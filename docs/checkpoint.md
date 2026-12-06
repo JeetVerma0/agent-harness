@@ -1,0 +1,10 @@
+# Session checkpoint
+
+Phase 0 was approved and established by commit `1b1f175`. Phase 1 is on `phase-1/offline-runtime`. The [README](../README.md) contains clean-profile commands and the acceptance test entry point.
+
+- The coordinator uses a foreground asyncio server, a private Unix socket and one SQLite WAL writer per project. Registration pins the root identity. Linux `openat2` resolves a relative path beneath the pinned root and refuses symlinks and mount crossings.
+- The only executable operation is a live file-size read inside the coordinator. The committed running transition serves as its execution intent. Startup can repeat the metadata read if interrupted. The database records one terminal result per operation key. A changed file may produce a different size on the repeated read.
+- Phase 1 uses task versions and an OS lock for fencing. Worker leases and external-effect reconciliation belong to later slices. The host owner and state directory parents remain trusted. Support was exercised on Ubuntu x86-64 with Python 3.13.14 and SQLite 3.53.2.
+- Four acceptance tests cover clean-profile setup, isolation, path and approval denials, cancellation, the resource gate and 240 SIGKILL trials across six transitions. Recovery preserved committed event prefixes and produced one terminal state per operation key. Run them with `python3 -m unittest discover -s tests -v`. Compilation passed. Static type checking and automated linting await an installed tool.
+- The acceptance run measured 25,580 KiB peak coordinator RSS against 256 MiB for 1,000 completed tasks, 3.29 seconds elapsed, 2.79 seconds coordinator CPU and 4,455,976 bytes of SQLite files including live WAL and shared memory.
+- Obtain approval before starting Phase 2. Its gate includes sandbox enforcement for repository subprocesses, dirty-tree preservation, stale-base rejection and secret scanning before local commits. Process SIGKILL tests in Phase 1 exercise transaction recovery. Power-loss durability and namespace/cgroup enforcement remain unverified.
