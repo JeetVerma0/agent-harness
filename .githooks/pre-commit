@@ -1,2 +1,2 @@
 #!/bin/sh
-exec python3 "$(dirname "$0")/scan.py" staged
+exec python3 -m agent_harness.publication staged

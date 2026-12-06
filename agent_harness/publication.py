@@ -2,24 +2,13 @@
 
 from __future__ import annotations
 
-import fnmatch
 import os
 import re
 import subprocess
 import sys
 
-PRIVATE_DIRS = {".agent-harness", ".agents", ".aws", ".codex", ".ssh", ".gnupg", "__pycache__"}
-PRIVATE_NAMES = (".env", ".env.*", ".netrc", ".npmrc", ".pypirc", "auth.json",
-                 "credentials.json", "*.sqlite*", "*.db", "*.db-*", "*.pem", "*.key",
-                 "*.p12", "*.pfx", "id_rsa*", "id_ed25519*")
-SECRET = re.compile(
-    rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
-    rb"|(?:gh[pousr]_|github_pat_|sk-(?:proj-)?|xox[baprs]-)[A-Za-z0-9_-]{20,}"
-    rb"|(?:AKIA|ASIA)[A-Z0-9]{16}"
-    rb"|https?://[^/\s:@]+:[^/\s@]+@"
-    rb"|(?i:\b(?:api[_-]?key|client[_-]?secret|access[_-]?token|password)"
-    rb"\s*[:=]\s*['\"][A-Za-z0-9_./+=-]{16,}['\"])"
-)
+from agent_harness.sensitive import SECRET, private_path
+
 OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 NOREPLY = re.compile(rb"@users\.noreply\.github\.com> ")
 
@@ -44,11 +33,7 @@ def check_tree(tree: str, scanned: set[str]) -> None:
             continue
         header, path = item.split(b"\t", 1)
         _, kind, oid = header.decode("ascii").split()
-        parts = os.fsdecode(path).lower().split("/")
-        name = parts[-1]
-        if PRIVATE_DIRS.intersection(parts) or (
-            name != ".env.example" and any(fnmatch.fnmatchcase(name, p) for p in PRIVATE_NAMES)
-        ):
+        if private_path(path):
             raise ValueError(f"private path in tree {tree}")
         if kind == "blob" and oid not in scanned:
             check_object("blob", oid)

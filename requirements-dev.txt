@@ -1,0 +1,8 @@
+# Ruff and mypy development tools with their resolved dependencies.
+ruff==0.17.6
+mypy==2.4.1
+ast-serialize==0.13.1
+librt==0.17.0
+mypy-extensions==1.2.0
+pathspec==1.1.1
+typing-extensions==4.16.0

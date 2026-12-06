@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
-from contextlib import closing
 import os
-from pathlib import Path
 import sqlite3
 import time
+from contextlib import closing
+from pathlib import Path
 from typing import Literal, TypedDict, cast
 
-from .workspace import Denied, exclusive, file_size, path_parts, private_directory, project_directory
+from .workspace import (
+    Denied,
+    exclusive,
+    file_size,
+    path_parts,
+    private_directory,
+    project_directory,
+)
 
 Status = Literal["pending", "approved", "running", "completed", "failed", "cancelled"]
 POLICY = 1
@@ -32,6 +39,37 @@ CREATE TABLE event (
     UNIQUE(task, version)
 );
 PRAGMA user_version = 1;
+"""
+
+
+CHANGE_SCHEMA = """
+CREATE TABLE local_change (
+    id TEXT PRIMARY KEY,
+    version INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    base TEXT NOT NULL,
+    path TEXT NOT NULL,
+    expected TEXT NOT NULL,
+    replacement TEXT NOT NULL,
+    workspace TEXT,
+    tree TEXT,
+    validation TEXT,
+    receipt TEXT,
+    expires INTEGER,
+    approval_policy INTEGER,
+    commit_oid TEXT,
+    error TEXT
+);
+CREATE TABLE change_event (
+    seq INTEGER PRIMARY KEY,
+    change_id TEXT NOT NULL REFERENCES local_change(id),
+    version INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    timestamp INTEGER NOT NULL,
+    UNIQUE(change_id, version)
+);
+PRAGMA user_version = 2;
 """
 
 
@@ -72,7 +110,14 @@ def open_db(directory: Path) -> sqlite3.Connection:
             except sqlite3.Error:
                 db.rollback()
                 raise
-        elif version != 1:
+            version = 1
+        if version == 1:
+            try:
+                db.executescript("BEGIN IMMEDIATE;\n" + CHANGE_SCHEMA + "\nCOMMIT;")
+            except sqlite3.Error:
+                db.rollback()
+                raise
+        elif version != 2:
             raise Denied("unsupported state schema version")
         return db
     except BaseException:
@@ -105,7 +150,9 @@ def register(state: Path, project: str, path: Path) -> None:
                 other_file = entry / "state.sqlite3"
                 if not other_file.exists():
                     continue
-                with closing(sqlite3.connect(other_file.as_uri() + "?mode=ro", uri=True)) as other_db:
+                with closing(
+                    sqlite3.connect(other_file.as_uri() + "?mode=ro", uri=True)
+                ) as other_db:
                     other_db.row_factory = sqlite3.Row
                     version = other_db.execute("PRAGMA user_version").fetchone()[0]
                     other = registered_root(other_db) if version else None
@@ -117,7 +164,9 @@ def register(state: Path, project: str, path: Path) -> None:
                 identity = (root, info.st_dev, info.st_ino)
                 if existing and existing != identity:
                     raise Denied("project name already registered to a different root")
-                db.execute("INSERT OR IGNORE INTO project VALUES (1, ?, ?, ?)", (str(root), *identity[1:]))
+                db.execute(
+                    "INSERT OR IGNORE INTO project VALUES (1, ?, ?, ?)", (str(root), *identity[1:])
+                )
     finally:
         os.close(fd)
 
@@ -165,9 +214,15 @@ class TaskStore:
             updated = self.db.execute(
                 "UPDATE task SET version = version + 1, status = ?, approval_policy = ?, "
                 "expires = ?, size = ?, error = ? WHERE id = ? AND version = ?",
-                (status, POLICY if status in {"approved", "running"} else None,
-                 int(time.time()) + APPROVAL_SECONDS if status == "approved" else None,
-                 size, error, task["id"], task["version"]),
+                (
+                    status,
+                    POLICY if status in {"approved", "running"} else None,
+                    int(time.time()) + APPROVAL_SECONDS if status == "approved" else None,
+                    size,
+                    error,
+                    task["id"],
+                    task["version"],
+                ),
             )
             if updated.rowcount != 1:
                 raise Denied("stale task version")
@@ -195,8 +250,12 @@ class TaskStore:
         if task["status"] in {"completed", "failed"}:
             return task
         expiry = task["expires"]
-        if (task["status"] != "approved" or task["approval_policy"] != POLICY
-                or expiry is None or expiry <= int(time.time())):
+        if (
+            task["status"] != "approved"
+            or task["approval_policy"] != POLICY
+            or expiry is None
+            or expiry <= int(time.time())
+        ):
             raise Denied("current approval required")
         return self.finish(self.transition(task, "running"))
 
@@ -210,5 +269,7 @@ class TaskStore:
         return self.transition(task, "completed", size=size)
 
     def recover(self) -> None:
-        while row := self.db.execute("SELECT id FROM task WHERE status = 'running' LIMIT 1").fetchone():
+        while row := self.db.execute(
+            "SELECT id FROM task WHERE status = 'running' LIMIT 1"
+        ).fetchone():
             self.finish(self.task(row["id"]))

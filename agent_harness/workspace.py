@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
 import ctypes
 import fcntl
 import os
-from pathlib import Path
 import platform
 import re
 import stat
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
 
 
 class Denied(ValueError):
@@ -54,8 +54,7 @@ def path_parts(relative: str) -> list[str]:
 
 
 class OpenHow(ctypes.Structure):
-    _fields_ = [("flags", ctypes.c_uint64), ("mode", ctypes.c_uint64),
-                ("resolve", ctypes.c_uint64)]
+    _fields_ = [("flags", ctypes.c_uint64), ("mode", ctypes.c_uint64), ("resolve", ctypes.c_uint64)]
 
 
 def file_size(root_fd: int, relative: str) -> int:
@@ -67,7 +66,9 @@ def file_size(root_fd: int, relative: str) -> int:
     resolve_no_xdev = 0x01
     resolve_no_symlinks = 0x04
     resolve_beneath = 0x08
-    how = OpenHow(os.O_PATH | os.O_CLOEXEC, 0, resolve_no_xdev | resolve_no_symlinks | resolve_beneath)
+    how = OpenHow(
+        os.O_PATH | os.O_CLOEXEC, 0, resolve_no_xdev | resolve_no_symlinks | resolve_beneath
+    )
     fd: int = syscall(437, root_fd, os.fsencode(relative), ctypes.byref(how), ctypes.sizeof(how))
     if fd < 0:
         raise Denied("file unavailable within the project boundary")

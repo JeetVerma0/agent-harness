@@ -4,23 +4,24 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from collections.abc import Sequence
-from contextlib import closing
 import json
 import os
-from pathlib import Path
 import re
 import signal
 import socket
 import sqlite3
 import sys
+from collections.abc import Sequence
+from contextlib import closing
+from pathlib import Path
 from typing import TypeAlias
 
+from .changes import ChangeEvent, ChangeView, LocalChanges, view
 from .store import Event, Task, TaskStore, open_db, register, registered_root
 from .workspace import Denied, exclusive, file_size, private_directory, project_directory
 
 Reply: TypeAlias = Task | list[Event]
-MAX_MESSAGE = 16384
+MAX_MESSAGE = 32768
 
 
 def dispatch(store: TaskStore, request: object) -> Reply:
@@ -56,14 +57,76 @@ def dispatch(store: TaskStore, request: object) -> Reply:
             raise Denied("unknown operation")
 
 
+ChangeReply: TypeAlias = ChangeView | list[ChangeEvent] | str
+
+
+def field(request: dict[str, object], name: str, kind: type[str] | type[int]) -> str | int:
+    value = request.get(name)
+    if kind is str and isinstance(value, str):
+        return value
+    if kind is int and type(value) is int and 0 <= value < 2**63:
+        return value
+    raise Denied(f"invalid {name}")
+
+
+async def dispatch_change(changes: LocalChanges, request: dict[str, object]) -> ChangeReply:
+    operation = request.get("op")
+    key = field(request, "id", str)
+    assert isinstance(key, str)
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", key):
+        raise Denied("invalid operation key")
+    match operation:
+        case "change-prepare":
+            branch, path, expected, replacement = (
+                field(request, name, str) for name in ("branch", "path", "expected", "replacement")
+            )
+            assert all(isinstance(value, str) for value in (branch, path, expected, replacement))
+            return view(
+                changes.prepare(key, str(branch), str(path), str(expected), str(replacement))
+            )
+        case "change-diff":
+            return changes.diff(key)
+        case "change-show":
+            return view(changes.get(key))
+        case "change-events":
+            return changes.history(key, int(field(request, "after", int)))
+        case "change-validate":
+            return view(await changes.validate(key))
+        case "change-approve":
+            return view(
+                changes.approve(
+                    key, int(field(request, "version", int)), str(field(request, "tree", str))
+                )
+            )
+        case "change-cancel":
+            return view(changes.cancel(key, int(field(request, "version", int))))
+        case "change-commit":
+            return view(
+                changes.commit(
+                    key, int(field(request, "version", int)), str(field(request, "message", str))
+                )
+            )
+        case _:
+            raise Denied("unknown local change operation")
+
+
 async def handle(
-    reader: asyncio.StreamReader, writer: asyncio.StreamWriter, store: TaskStore
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    store: TaskStore,
+    changes: LocalChanges,
 ) -> None:
+    response: dict[str, object]
     try:
         try:
             async with asyncio.timeout(5):
                 raw = await reader.readline()
-            response = {"result": dispatch(store, json.loads(raw))}
+            request = json.loads(raw)
+            operation = request.get("op") if isinstance(request, dict) else None
+            if isinstance(operation, str) and operation.startswith("change-"):
+                response = {"result": await dispatch_change(changes, request)}
+            else:
+                response = {"result": dispatch(store, request)}
         except Denied as error:
             response = {"error": str(error)}
         except (TimeoutError, ValueError, RecursionError):
@@ -94,12 +157,14 @@ async def serve(directory: Path) -> None:
                 raise Denied("registered root identity changed")
             store = TaskStore(db, root_fd)
             store.recover()
-            await listen(directory, store)
+            changes = LocalChanges(db, directory, root_fd)
+            changes.recover()
+            await listen(directory, store, changes)
         finally:
             os.close(root_fd)
 
 
-async def listen(directory: Path, store: TaskStore) -> None:
+async def listen(directory: Path, store: TaskStore, changes: LocalChanges) -> None:
     socket_path = directory / "control.sock"
     socket_path.unlink(missing_ok=True)
     stop = asyncio.Event()
@@ -108,8 +173,9 @@ async def listen(directory: Path, store: TaskStore) -> None:
         loop.add_signal_handler(sig, stop.set)
     try:
         server = await asyncio.start_unix_server(
-            lambda reader, writer: handle(reader, writer, store),
-            path=socket_path, limit=MAX_MESSAGE,
+            lambda reader, writer: handle(reader, writer, store, changes),
+            path=socket_path,
+            limit=MAX_MESSAGE,
         )
         async with server:
             socket_path.chmod(0o600)
@@ -121,8 +187,10 @@ async def listen(directory: Path, store: TaskStore) -> None:
 
 async def request(directory: Path, payload: dict[str, str | int]) -> object:
     private_directory(directory)
-    async with asyncio.timeout(10):
-        reader, writer = await asyncio.open_unix_connection(directory / "control.sock", limit=1 << 20)
+    async with asyncio.timeout(100):
+        reader, writer = await asyncio.open_unix_connection(
+            directory / "control.sock", limit=1 << 20
+        )
         try:
             writer.write(json.dumps(payload).encode() + b"\n")
             await writer.drain()
@@ -151,6 +219,23 @@ def parser() -> argparse.ArgumentParser:
             command.add_argument("path")
         if name in {"approve", "cancel"}:
             command.add_argument("version", type=int)
+    prepare = commands.add_parser("change-prepare")
+    prepare.add_argument("id")
+    prepare.add_argument("branch")
+    prepare.add_argument("path")
+    prepare.add_argument("expected")
+    prepare.add_argument("replacement_file", type=Path)
+    for name in ("show", "diff", "events", "validate", "approve", "cancel", "commit"):
+        command = commands.add_parser(f"change-{name}")
+        command.add_argument("id")
+        if name == "events":
+            command.add_argument("--after", type=int, default=0)
+        if name in {"approve", "cancel", "commit"}:
+            command.add_argument("version", type=int)
+        if name == "approve":
+            command.add_argument("tree")
+        if name == "commit":
+            command.add_argument("message")
     return cli
 
 
@@ -172,9 +257,8 @@ def doctor(state: Path) -> dict[str, str | bool]:
         "unix_socket": True,
         "state": str(state),
         "state_exists": state.exists(),
-        "max_project_name_fits_socket": len(os.fsencode(
-            state / ("p" * 32) / "control.sock"
-        )) <= 107,
+        "max_project_name_fits_socket": len(os.fsencode(state / ("p" * 32) / "control.sock"))
+        <= 107,
     }
 
 
@@ -200,9 +284,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             asyncio.run(serve(directory))
         else:
             payload: dict[str, str | int] = {"op": args.command}
-            for key in ("id", "path", "version", "after"):
+            for key in ("id", "path", "version", "after", "branch", "expected", "tree", "message"):
                 if hasattr(args, key):
                     payload[key] = getattr(args, key)
+            if args.command == "change-prepare":
+                with args.replacement_file.open("rb") as stream:
+                    data = stream.read(4097)
+                if len(data) > 4096:
+                    raise Denied("replacement exceeds 4096 bytes")
+                payload["replacement"] = data.decode("utf-8")
             print(json.dumps(asyncio.run(request(directory, payload))))
         return 0
     except (OSError, Denied, sqlite3.Error, TimeoutError, ValueError) as error:

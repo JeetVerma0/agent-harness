@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+ruff check .
+ruff format --check .
+python3 -m mypy
+python3 -m unittest discover -s tests -v

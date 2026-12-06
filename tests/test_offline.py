@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
-from collections.abc import Iterator
 import json
 import os
-from pathlib import Path
 import select
 import signal
 import socket
@@ -16,7 +13,10 @@ import sys
 import tempfile
 import time
 import unittest
-from typing import Any
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from pathlib import Path
+from typing import Any, cast
 
 OFFLINE = """
 import socket
@@ -66,7 +66,9 @@ raise SystemExit(main(args))
 """
 
 
-class OfflineAcceptance(unittest.TestCase):
+class CoordinatorFixture(unittest.TestCase):
+    audit = OFFLINE
+
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory(prefix="ah-")
         self.addCleanup(temporary.cleanup)
@@ -80,25 +82,34 @@ class OfflineAcceptance(unittest.TestCase):
     def args(self, project: str) -> list[str]:
         return ["--state", str(self.state), "--project", project]
 
-    def cli(self, *args: str, project: str = "demo", ok: bool = True) -> subprocess.CompletedProcess[str]:
+    def cli(
+        self, *args: str, project: str = "demo", ok: bool = True
+    ) -> subprocess.CompletedProcess[str]:
         result = subprocess.run(
             [sys.executable, "-m", "agent_harness", *self.args(project), *args],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True,
+            text=True,
+            timeout=10,
         )
         self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
         return result
 
     @contextmanager
     def coordinator(
-        self, project: str = "demo", crash: tuple[str, str] | None = None
+        self,
+        project: str = "demo",
+        crash: tuple[str, str] | None = None,
+        bootstrap: str | None = None,
     ) -> Iterator[subprocess.Popen[str]]:
         entry = "\nfrom agent_harness.__main__ import main\nraise SystemExit(main())"
-        launcher = [sys.executable, "-c", OFFLINE + entry]
+        launcher = [sys.executable, "-c", self.audit + (bootstrap or "") + entry]
         if crash:
-            launcher = [sys.executable, "-c", OFFLINE + CRASH, *crash]
+            launcher = [sys.executable, "-c", self.audit + CRASH, *crash]
         with subprocess.Popen(
             [*launcher, *self.args(project), "serve"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
         ) as process:
             try:
                 assert process.stdout is not None
@@ -113,19 +124,21 @@ class OfflineAcceptance(unittest.TestCase):
                     process.terminate()
                 process.communicate(timeout=10)
 
-    def rpc(self, op: str, *, project: str = "demo", **kwargs: str | int) -> dict[str, Any]:
+    def rpc(self, op: str, *, project: str | int = "demo", **kwargs: str | int) -> dict[str, Any]:
         with socket.socket(socket.AF_UNIX) as client:
             client.settimeout(5)
-            client.connect(str(self.state / project / "control.sock"))
+            client.connect(str(self.state / str(project) / "control.sock"))
             client.sendall(json.dumps({"op": op, **kwargs}).encode() + b"\n")
             with client.makefile("rb") as stream:
-                return json.loads(stream.readline())
+                return cast(dict[str, Any], json.loads(stream.readline()))
 
     def task(self, op: str, key: str, **kwargs: str | int) -> dict[str, Any]:
         response = self.rpc(op, id=key, **kwargs)
         self.assertIn("result", response, response)
-        return response["result"]
+        return cast(dict[str, Any], response["result"])
 
+
+class OfflineAcceptance(CoordinatorFixture):
     def test_clean_profile_cli_lock_and_isolation(self) -> None:
         self.assertEqual(self.state.stat().st_mode & 0o777, 0o700)
         other = self.base / "other"
@@ -218,8 +231,13 @@ class OfflineAcceptance(unittest.TestCase):
                                 self.rpc(op, project=project, id="key", **fields)
                             self.assertEqual(process.wait(timeout=5), -signal.SIGKILL)
                         with closing(sqlite3.connect(self.state / project / "state.sqlite3")) as db:
-                            committed = [row[0] for row in db.execute("SELECT status FROM event ORDER BY seq")]
-                        self.assertEqual(committed, prefix + ([status] if boundary == "after" else []))
+                            committed = [
+                                row[0]
+                                for row in db.execute("SELECT status FROM event ORDER BY seq")
+                            ]
+                        self.assertEqual(
+                            committed, prefix + ([status] if boundary == "after" else [])
+                        )
                         with self.coordinator(project):
                             if not committed:
                                 self.rpc("submit", project=project, id="key", path=path)
@@ -237,13 +255,20 @@ class OfflineAcceptance(unittest.TestCase):
                             events = self.rpc("events", project=project, after=0)["result"]
                             actual = [event["status"] for event in events]
                             expected = (
-                                ["pending", "cancelled"] if status == "cancelled"
-                                else ["pending", "approved", "running",
-                                      "failed" if status == "failed" else "completed"]
+                                ["pending", "cancelled"]
+                                if status == "cancelled"
+                                else [
+                                    "pending",
+                                    "approved",
+                                    "running",
+                                    "failed" if status == "failed" else "completed",
+                                ]
                             )
                             self.assertEqual(actual, expected)
-                            self.assertEqual(actual[:len(committed)], committed)
-                            self.assertEqual([e["version"] for e in events], list(range(1, len(events) + 1)))
+                            self.assertEqual(actual[: len(committed)], committed)
+                            self.assertEqual(
+                                [e["version"] for e in events], list(range(1, len(events) + 1))
+                            )
 
     def test_1000_task_resource_budget(self) -> None:
         with self.coordinator() as process:
