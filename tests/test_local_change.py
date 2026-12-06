@@ -48,7 +48,7 @@ assert p.read_text() == "FIXED\\n"
 """
 
 
-class LocalChangeAcceptance(CoordinatorFixture):
+class GitFixture(CoordinatorFixture):
     audit = ""
 
     def git(self, *args: str, root: Path | None = None) -> str:
@@ -59,6 +59,8 @@ class LocalChangeAcceptance(CoordinatorFixture):
             timeout=20,
         ).strip()
 
+
+class LocalChangeAcceptance(GitFixture):
     def initialize(self, validator: str = VALIDATOR) -> str:
         self.git("init", "-q", "-b", "main", "--template=")
         self.git("config", "user.name", "Fixture")
@@ -96,7 +98,7 @@ class LocalChangeAcceptance(CoordinatorFixture):
                 "INSERT INTO event(task, version, status, timestamp) VALUES ('old', 1, 'pending', 1)"
             )
         with closing(open_db(legacy)) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 4)
             self.assertEqual(
                 db.execute("SELECT status FROM task WHERE id = 'old'").fetchone()[0], "pending"
             )

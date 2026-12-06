@@ -14,16 +14,20 @@ import sys
 from collections.abc import Sequence
 from contextlib import closing
 from pathlib import Path
-from typing import TypeAlias
+from typing import TypeAlias, cast
 
 from .changes import ChangeEvent, ChangeView, LocalChanges, view
 from .codex_provider import CodexConfig
+from .integration import Integration
 from .model_jobs import JobEvent, ModelJobs
+from .ollama_provider import embed_texts, embedding_identity
+from .repository_index import Mode, source_snapshot
 from .store import Event, Task, TaskStore, open_db, register, registered_root
+from .workflow import ROLES, Workflow
 from .workspace import Denied, exclusive, file_size, private_directory, project_directory
 
 Reply: TypeAlias = Task | list[Event]
-MAX_MESSAGE = 32768
+MAX_MESSAGE = 81920
 
 
 def dispatch(store: TaskStore, request: object) -> Reply:
@@ -84,7 +88,7 @@ async def dispatch_change(changes: LocalChanges, request: dict[str, object]) -> 
             )
             assert all(isinstance(value, str) for value in (branch, path, expected, replacement))
             return view(
-                changes.prepare(key, str(branch), str(path), str(expected), str(replacement))
+                await changes.prepare(key, str(branch), str(path), str(expected), str(replacement))
             )
         case "change-diff":
             return changes.diff(key)
@@ -144,12 +148,114 @@ async def dispatch_model(
     return jobs.view(job)
 
 
+async def dispatch_index(workflow: Workflow, root_fd: int, request: dict[str, object]) -> object:
+    index = workflow.index
+    match request.get("op"):
+        case "index-refresh":
+            if workflow.active or workflow.refreshing:
+                raise Denied("the project scheduler or index is busy")
+            workflow.refreshing = True
+            try:
+                revision, files = await asyncio.to_thread(
+                    source_snapshot, root_fd, str(field(request, "branch", str))
+                )
+                return index.rebuild(revision, files)
+            finally:
+                workflow.refreshing = False
+        case "index-embed":
+            lock = Path(f"/run/user/{os.getuid()}")
+            private_directory(lock)
+            with exclusive(lock / "agent-harness-ollama.lock"):
+                model = await asyncio.to_thread(embedding_identity)
+                batch = index.missing_vectors(model, 16)
+                if not batch:
+                    return {"model": model, "embedded": 0, "input_tokens": 0}
+                vectors, tokens = await asyncio.to_thread(embed_texts, [text for _, text in batch])
+                if await asyncio.to_thread(embedding_identity) != model:
+                    raise Denied("embedding model changed during indexing")
+                index.save_vectors(
+                    model, list(zip([key for key, _ in batch], vectors, strict=True))
+                )
+                return {"model": model, "embedded": len(batch), "input_tokens": tokens}
+        case "index-query":
+            mode = str(field(request, "mode", str))
+            if mode not in {"baseline", "lexical", "graph", "hybrid"}:
+                raise Denied("unknown retrieval mode")
+            query = str(field(request, "query", str))
+            if len(query.encode()) > 512:
+                raise Denied("retrieval query exceeds its byte budget")
+            budget = int(field(request, "budget", int))
+            semantic = None
+            if mode == "hybrid":
+                lock = Path(f"/run/user/{os.getuid()}")
+                private_directory(lock)
+                with exclusive(lock / "agent-harness-ollama.lock"):
+                    model = await asyncio.to_thread(embedding_identity)
+                    vectors, _ = await asyncio.to_thread(embed_texts, [query])
+                    semantic = (model, vectors[0])
+            return index.packet(query, cast(Mode, mode), budget, semantic)
+        case _:
+            raise Denied("unknown repository index operation")
+
+
+async def dispatch_workflow(
+    workflow: Workflow, integration: Integration, request: dict[str, object]
+) -> object:
+    operation = request.get("op")
+    if operation == "workflow-roles":
+        return {
+            name: {
+                "instruction": role.instruction,
+                "operation": role.operation,
+                "inputs": sorted(role.inputs),
+                "outputs": sorted(role.outputs),
+            }
+            for name, role in ROLES.items()
+        }
+    key = str(field(request, "id", str))
+    match operation:
+        case "workflow-submit":
+            return workflow.submit(key, str(field(request, "manifest", str)))
+        case "workflow-show":
+            return workflow.view(key)
+        case "workflow-events":
+            return workflow.history(key, int(field(request, "after", int)))
+        case "workflow-approve":
+            return workflow.approve(
+                key, int(field(request, "version", int)), str(field(request, "digest", str))
+            )
+        case "workflow-run":
+            return await workflow.run(key, int(field(request, "version", int)))
+        case "workflow-pause":
+            return workflow.request_pause(key, int(field(request, "version", int)))
+        case "integrate-propose":
+            return integration.propose(
+                key, str(field(request, "workflow", str)), str(field(request, "branch", str))
+            )
+        case "integrate-show":
+            return integration.view(key)
+        case "integrate-validate":
+            return await integration.validate(key)
+        case "integrate-approve":
+            return integration.approve(
+                key, int(field(request, "version", int)), str(field(request, "digest", str))
+            )
+        case "integrate-apply":
+            return integration.apply(
+                key, int(field(request, "version", int)), str(field(request, "message", str))
+            )
+        case _:
+            raise Denied("unknown workflow operation")
+
+
 async def handle(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
     store: TaskStore,
     changes: LocalChanges,
     models: ModelJobs,
+    workflow: Workflow,
+    integration: Integration,
 ) -> None:
     response: dict[str, object]
     try:
@@ -162,6 +268,10 @@ async def handle(
                 response = {"result": await dispatch_change(changes, request)}
             elif isinstance(operation, str) and operation.startswith("model-"):
                 response = {"result": await dispatch_model(models, request)}
+            elif isinstance(operation, str) and operation.startswith("index-"):
+                response = {"result": await dispatch_index(workflow, store.root_fd, request)}
+            elif isinstance(operation, str) and operation.startswith(("workflow-", "integrate-")):
+                response = {"result": await dispatch_workflow(workflow, integration, request)}
             else:
                 response = {"result": dispatch(store, request)}
         except Denied as error:
@@ -198,13 +308,22 @@ async def serve(directory: Path, provider_config: CodexConfig | None = None) -> 
             changes.recover()
             models = ModelJobs(db, directory, provider_config)
             models.recover()
-            await listen(directory, store, changes, models)
+            workflow = Workflow(db, changes)
+            workflow.recover()
+            integration = Integration(db, changes, workflow)
+            integration.recover()
+            await listen(directory, store, changes, models, workflow, integration)
         finally:
             os.close(root_fd)
 
 
 async def listen(
-    directory: Path, store: TaskStore, changes: LocalChanges, models: ModelJobs
+    directory: Path,
+    store: TaskStore,
+    changes: LocalChanges,
+    models: ModelJobs,
+    workflow: Workflow,
+    integration: Integration,
 ) -> None:
     socket_path = directory / "control.sock"
     socket_path.unlink(missing_ok=True)
@@ -214,7 +333,9 @@ async def listen(
         loop.add_signal_handler(sig, stop.set)
     try:
         server = await asyncio.start_unix_server(
-            lambda reader, writer: handle(reader, writer, store, changes, models),
+            lambda reader, writer: handle(
+                reader, writer, store, changes, models, workflow, integration
+            ),
             path=socket_path,
             limit=MAX_MESSAGE,
         )
@@ -292,6 +413,33 @@ def parser() -> argparse.ArgumentParser:
             command.add_argument("version", type=int)
         if name in {"approve", "accept"}:
             command.add_argument("digest")
+    commands.add_parser("index-refresh").add_argument("branch")
+    commands.add_parser("index-embed")
+    query = commands.add_parser("index-query")
+    query.add_argument("mode", choices=("baseline", "lexical", "graph", "hybrid"))
+    query.add_argument("query")
+    query.add_argument("--budget", type=int, default=4096)
+    commands.add_parser("workflow-roles")
+    for name in ("submit", "show", "events", "approve", "run", "pause"):
+        command = commands.add_parser(f"workflow-{name}")
+        command.add_argument("id")
+        if name == "submit":
+            command.add_argument("manifest_file", type=Path)
+        if name == "events":
+            command.add_argument("--after", type=int, default=0)
+        if name in {"approve", "run", "pause"}:
+            command.add_argument("version", type=int)
+        if name == "approve":
+            command.add_argument("digest")
+    for name in ("propose", "show", "validate", "approve", "apply"):
+        command = commands.add_parser(f"integrate-{name}")
+        command.add_argument("id")
+        if name == "propose":
+            command.add_argument("workflow")
+            command.add_argument("branch")
+        if name in {"approve", "apply"}:
+            command.add_argument("version", type=int)
+            command.add_argument("digest" if name == "approve" else "message")
     return cli
 
 
@@ -358,6 +506,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "message",
                 "route",
                 "digest",
+                "mode",
+                "query",
+                "budget",
+                "workflow",
             ):
                 if hasattr(args, key):
                     payload[key] = getattr(args, key)
@@ -373,6 +525,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if len(data) > 2048:
                     raise Denied("model packet exceeds 2048 bytes")
                 payload["packet"] = data.decode("utf-8")
+            if args.command == "workflow-submit":
+                with args.manifest_file.open("rb") as stream:
+                    data = stream.read(12_289)
+                if len(data) > 12_288:
+                    raise Denied("workflow manifest exceeds 12,288 bytes")
+                payload["manifest"] = data.decode("utf-8")
             print(json.dumps(asyncio.run(request(directory, payload))))
         return 0
     except (OSError, Denied, sqlite3.Error, TimeoutError, ValueError) as error:

@@ -38,3 +38,17 @@ A separate Ollama probe sampled 3,183,220 KiB peak aggregate daemon and runner R
 A semantic holdout exposed a second issue after the one-sentence constraint. The generic prompt could quote an incidental sentence instead of the reported incident. The incident-focused prompt passed four labeled synthetic cases with distractors. The previously failed case also passed through the final end-to-end summary and embedding adapter, with 94 input and 14 output tokens.
 
 Phase 3 release gates passed Ruff lint and formatting, strict mypy, 18 tests including the 240 Phase 1 crash trials, and a focused six-test rerun after the incident-prompt correction. The complete regression run took 194.350 seconds. Phase 4 is next.
+
+## Phase 4
+
+Phase 3 is published as `366665e`. Phase 4 was implemented on `phase-4/evaluated-parallel-workflow`. Migration 4 adds revision-scoped index tables, durable workflows and combined-tree integration. The Git broker now allows two host-wide parallel worktree preparations and one repository validation service.
+
+The disposable application proved two preparations overlapped using a thread barrier. After combined validation and digest approval, an injected kill after the destination ref update left the coordinator able to reconcile the commit on restart. Phase 4 also verified blocked dependencies, serialization of same-path work, index updates from dirty files, and refusal to update a checked-out destination.
+
+Warm graph context selection at 10,000 synthetic chunks measured 0.178–0.196 ms p95 across targeted runs, excluding embedding time. A separate six-test run sampled 75,552 KiB peak RSS for the test/coordinator process tree and 1,327,212 KiB for the concurrent Ollama embedding process tree. The combined validator's systemd memory peak was 6,750,208 bytes. Host free swap was unchanged across that sample.
+
+The first full-context generative benchmark call exceeded the local 60-second response deadline. The revised reproducible evaluation checks exact numeric settings through deterministic AST evidence and measures packet tokens using Ollama's embedding tokenizer. Identical packets reuse their observed token count. Hybrid trials include query tokens and amortized indexing tokens. Reproduce with `python3 -m benchmarks.retrieval .agent-harness/benchmarks/phase4.json`.
+
+All 240 paired trials completed. All four modes solved 60 of 60 deterministic setting-resolution tasks. Median input savings were 87.08% lexical, 78.95% graph and 77.34% hybrid against the allowlisted baseline. Hybrid counts include local query and amortized indexing costs. These results measure context selection and local tokenizer counts. They do not estimate Codex billing or generalized implementation accuracy. [Trial evidence](../benchmarks/evidence/phase4.json)
+
+The full regression run passed 23 tests in 226.841 seconds, including 240 Phase 1 SIGKILL trials. After the worker-slot change, 14 focused Git and workflow tests passed in 17.488 seconds. The additional rename, dynamic-import and untrusted-text test also passed. Ruff and strict mypy passed on the milestone. Phase 5 is next.

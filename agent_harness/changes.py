@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -13,7 +14,7 @@ from typing import TypedDict
 from uuid import uuid4
 
 from . import sandbox
-from .git_change import OID, Broker, change_path, source_head
+from .git_change import OID, Broker, change_path, preparation_slot, source_head
 from .sensitive import SECRET
 from .store import APPROVAL_SECONDS
 from .workspace import Denied
@@ -81,6 +82,7 @@ class LocalChanges:
         self.db = db
         self.directory = directory
         self.source = Path(f"/proc/{os.getpid()}/fd/{root_fd}")
+        self.preparing: set[str] = set()
 
     def get(self, key: str) -> Change:
         row = self.db.execute("SELECT * FROM local_change WHERE id = ?", (key,)).fetchone()
@@ -129,7 +131,9 @@ class LocalChanges:
             raise Denied("local change has no worktree")
         return Broker(self.directory / f"work-{change.workspace}")
 
-    def prepare(self, key: str, branch: str, path: str, expected: str, replacement: str) -> Change:
+    def prepare_intent(
+        self, key: str, branch: str, path: str, expected: str, replacement: str
+    ) -> Change:
         change_path(path)
         if path == "validate.py":
             raise Denied("the validation entry point belongs to the approved base")
@@ -158,23 +162,38 @@ class LocalChanges:
         if change.status != "preparing":
             return change
         # Each interrupted prepare is retained. A retry gets a clean worktree.
-        change = self.transition(change, "preparing", workspace=uuid4().hex)
+        return self.transition(change, "preparing", workspace=uuid4().hex)
+
+    def materialize(self, change: Change) -> tuple[str, str]:
         broker = self.broker(change)
-        try:
-            self.current_base(change)
-            broker.directory.mkdir(mode=0o700)
-            broker.checkout(self.source, change.base)
-            tree = broker.edit(change.base, path, expected, replacement)
-            status = (
-                "empty"
-                if tree == broker.command("rev-parse", f"{change.base}^{{tree}}").decode().strip()
-                else "prepared"
-            )
-            return self.transition(change, status, tree=tree)
-        except Denied as error:
-            return self.transition(change, "failed", error=str(error))
-        except (OSError, UnicodeError, ValueError):
-            return self.transition(change, "failed", error="could not materialize the local change")
+        self.current_base(change)
+        broker.directory.mkdir(mode=0o700)
+        broker.checkout(self.source, change.base)
+        tree = broker.edit(change.base, change.path, change.expected, change.replacement)
+        base_tree = broker.command("rev-parse", f"{change.base}^{{tree}}").decode().strip()
+        return ("empty" if tree == base_tree else "prepared"), tree
+
+    async def prepare(
+        self, key: str, branch: str, path: str, expected: str, replacement: str
+    ) -> Change:
+        if key in self.preparing:
+            raise Denied("the change is already being prepared")
+        with preparation_slot():
+            change = self.prepare_intent(key, branch, path, expected, replacement)
+            if change.status != "preparing":
+                return change
+            self.preparing.add(key)
+            try:
+                status, tree = await asyncio.to_thread(self.materialize, change)
+                return self.transition(change, status, tree=tree)
+            except Denied as error:
+                return self.transition(change, "failed", error=str(error))
+            except (OSError, UnicodeError, ValueError):
+                return self.transition(
+                    change, "failed", error="could not materialize the local change"
+                )
+            finally:
+                self.preparing.discard(key)
 
     async def validate(self, key: str) -> Change:
         change = self.get(key)

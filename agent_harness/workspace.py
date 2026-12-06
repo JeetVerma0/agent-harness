@@ -57,7 +57,8 @@ class OpenHow(ctypes.Structure):
     _fields_ = [("flags", ctypes.c_uint64), ("mode", ctypes.c_uint64), ("resolve", ctypes.c_uint64)]
 
 
-def file_size(root_fd: int, relative: str) -> int:
+@contextmanager
+def project_file(root_fd: int, relative: str) -> Iterator[int]:
     path_parts(relative)
     # openat2 is syscall 437 on the supported Linux x86-64 and arm64 ABIs.
     if platform.system() != "Linux" or platform.machine() not in {"x86_64", "aarch64"}:
@@ -76,6 +77,22 @@ def file_size(root_fd: int, relative: str) -> int:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise Denied("path must name a project-local regular file")
-        return info.st_size
+        yield fd
     finally:
         os.close(fd)
+
+
+def file_size(root_fd: int, relative: str) -> int:
+    with project_file(root_fd, relative) as fd:
+        return os.fstat(fd).st_size
+
+
+def read_file(root_fd: int, relative: str, limit: int) -> bytes:
+    with project_file(root_fd, relative) as proof:
+        if os.fstat(proof).st_size > limit:
+            raise Denied("file exceeds the scoped read limit")
+        with open(f"/proc/self/fd/{proof}", "rb") as stream:
+            data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise Denied("file exceeds the scoped read limit")
+        return data

@@ -25,13 +25,13 @@ class LocalResult(TypedDict):
     embedding_model: str
 
 
-def request(path: str, payload: dict[str, object]) -> dict[str, Any]:
+def request(path: str, payload: dict[str, object] | None = None) -> dict[str, Any]:
     connection = http.client.HTTPConnection("127.0.0.1", 11434, timeout=60)
     try:
         connection.request(
-            "POST",
+            "POST" if payload is not None else "GET",
             f"/api/{path}",
-            body=json.dumps(payload),
+            body=json.dumps(payload) if payload is not None else None,
             headers={"Content-Type": "application/json"},
         )
         response = connection.getresponse()
@@ -102,36 +102,55 @@ def local_summary(packet: str) -> LocalResult:
     )
     if not isinstance(summary, str) or summary not in candidates:
         raise Denied("local summary failed the source-grounding check")
-    embedded = request(
-        "embed",
-        {
-            "model": EMBED,
-            "input": packet,
-            "truncate": False,
-            "keep_alive": 0,
-            "options": OPTIONS,
-        },
-    )
-    vectors = embedded.get("embeddings")
-    if embedded.get("model") != EMBED or not isinstance(vectors, list) or len(vectors) != 1:
-        raise Denied("invalid embedding model or batch size")
-    vector = vectors[0]
-    if (
-        not isinstance(vector, list)
-        or len(vector) != DIMENSIONS
-        or not all(type(value) in {float, int} and math.isfinite(value) for value in vector)
-        or not 0.98 <= sum(value * value for value in vector) <= 1.02
-    ):
-        raise Denied("embedding failed its dimension or norm check")
-    first, second = (
-        count(generation.get("prompt_eval_count")),
-        count(embedded.get("prompt_eval_count")),
-    )
+    vectors, embedded_count = embed_texts([packet])
+    first = count(generation.get("prompt_eval_count"))
     return {
         "summary": summary,
-        "embedding": cast(list[float], vector),
-        "input": first + second if first is not None and second is not None else None,
+        "embedding": vectors[0],
+        "input": first + embedded_count
+        if first is not None and embedded_count is not None
+        else None,
         "output": count(generation.get("eval_count")),
         "summary_model": CHAT,
         "embedding_model": EMBED,
     }
+
+
+def embedding_identity() -> str:
+    for model in request("tags").get("models", []):
+        if isinstance(model, dict) and model.get("name") == EMBED:
+            key = model.get("digest")
+            if isinstance(key, str) and re.fullmatch(r"[a-f0-9]{64}", key):
+                return f"{EMBED}@{key}"
+    raise Denied("embedding model identifier is unavailable")
+
+
+def embed_texts(texts: list[str], *, keep_alive: int = 0) -> tuple[list[list[float]], int | None]:
+    if not 1 <= len(texts) <= 16 or any(not text or len(text.encode()) > 12_288 for text in texts):
+        raise Denied("invalid embedding request bounds")
+    embedded = request(
+        "embed",
+        {
+            "model": EMBED,
+            "input": texts,
+            "truncate": False,
+            "keep_alive": keep_alive,
+            "options": OPTIONS,
+        },
+    )
+    vectors = embedded.get("embeddings")
+    if (
+        embedded.get("model") != EMBED
+        or not isinstance(vectors, list)
+        or len(vectors) != len(texts)
+    ):
+        raise Denied("invalid embedding model or batch size")
+    for vector in vectors:
+        if (
+            not isinstance(vector, list)
+            or len(vector) != DIMENSIONS
+            or not all(type(value) in {float, int} and math.isfinite(value) for value in vector)
+            or not 0.98 <= sum(value * value for value in vector) <= 1.02
+        ):
+            raise Denied("embedding failed its dimension or norm check")
+    return cast(list[list[float]], vectors), count(embedded.get("prompt_eval_count"))

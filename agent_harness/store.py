@@ -9,6 +9,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Literal, TypedDict, cast
 
+from .repository_index import INDEX_SCHEMA
 from .workspace import (
     Denied,
     exclusive,
@@ -110,6 +111,32 @@ PRAGMA user_version = 3;
 """
 
 
+WORKFLOW_SCHEMA = """
+CREATE TABLE workflow (
+    id TEXT PRIMARY KEY, manifest TEXT NOT NULL, digest TEXT NOT NULL, overlay TEXT NOT NULL,
+    revision TEXT NOT NULL, version INTEGER NOT NULL, status TEXT NOT NULL
+);
+CREATE TABLE workflow_node (
+    workflow TEXT NOT NULL REFERENCES workflow(id), id TEXT NOT NULL,
+    status TEXT NOT NULL, artifact TEXT, PRIMARY KEY(workflow,id)
+);
+CREATE TABLE workflow_event (
+    seq INTEGER PRIMARY KEY, workflow TEXT NOT NULL REFERENCES workflow(id),
+    node TEXT, status TEXT NOT NULL, timestamp INTEGER NOT NULL
+);
+CREATE TABLE integration (
+    id TEXT PRIMARY KEY, workflow TEXT NOT NULL REFERENCES workflow(id),
+    branch TEXT NOT NULL, base TEXT NOT NULL, version INTEGER NOT NULL, status TEXT NOT NULL,
+    workspace TEXT NOT NULL, tree TEXT, digest TEXT, validation TEXT, receipt TEXT,
+    expires INTEGER, commit_oid TEXT, error TEXT
+);
+CREATE TABLE integration_event (
+    integration TEXT NOT NULL REFERENCES integration(id), version INTEGER NOT NULL,
+    status TEXT NOT NULL, timestamp INTEGER NOT NULL, PRIMARY KEY(integration,version)
+);
+"""
+
+
 class Task(TypedDict):
     id: str
     path: str
@@ -161,7 +188,19 @@ def open_db(directory: Path) -> sqlite3.Connection:
             except sqlite3.Error:
                 db.rollback()
                 raise
-        elif version != 3:
+            version = 3
+        if version == 3:
+            try:
+                db.executescript(
+                    "BEGIN IMMEDIATE;\n"
+                    + INDEX_SCHEMA
+                    + WORKFLOW_SCHEMA
+                    + "\nPRAGMA user_version = 4;\nCOMMIT;"
+                )
+            except sqlite3.Error:
+                db.rollback()
+                raise
+        elif version != 4:
             raise Denied("unsupported state schema version")
         return db
     except BaseException:

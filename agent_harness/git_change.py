@@ -6,12 +6,14 @@ import os
 import re
 import stat
 import subprocess
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from functools import cached_property
 from pathlib import Path
 from tempfile import TemporaryFile
 
 from .sensitive import SECRET, private_path
-from .workspace import Denied, path_parts
+from .workspace import Denied, exclusive, path_parts, private_directory
 
 MAX_PACK = 64 * 1024**2
 MAX_TREE = 16 * 1024**2
@@ -31,6 +33,22 @@ GIT_ENV = {
     "GIT_COMMITTER_EMAIL": "local@agent-harness.invalid",
 }
 OID = re.compile(r"[a-f0-9]{40}(?:[a-f0-9]{24})?")
+
+
+@contextmanager
+def preparation_slot() -> Iterator[None]:
+    runtime = Path(f"/run/user/{os.getuid()}")
+    private_directory(runtime)
+    with ExitStack() as locks:
+        for number in range(2):
+            try:
+                locks.enter_context(exclusive(runtime / f"agent-harness-git-{number}.lock"))
+                break
+            except Denied:
+                continue
+        else:
+            raise Denied("both Git preparation slots are busy")
+        yield
 
 
 def git_args(*args: str) -> list[str]:
@@ -131,39 +149,7 @@ class Broker:
             raise Denied("invalid base commit")
         object_format = "sha1" if len(base) == 40 else "sha256"
         git("init", "--bare", "--template=", f"--object-format={object_format}", str(self.metadata))
-        # Read the source objects through clean metadata, with a bounded temporary pack.
-        try:
-            with TemporaryFile(dir=self.directory) as pack:
-                subprocess.run(
-                    [
-                        "/usr/bin/prlimit",
-                        f"--fsize={MAX_PACK}",
-                        "--",
-                        *git_args(
-                            "--git-dir", str(self.metadata), "pack-objects", "--stdout", "--revs"
-                        ),
-                    ],
-                    cwd="/",
-                    input=(base + "\n").encode(),
-                    stdout=pack,
-                    stderr=subprocess.DEVNULL,
-                    env=GIT_ENV | {"GIT_ALTERNATE_OBJECT_DIRECTORIES": str(objects)},
-                    check=True,
-                    timeout=30,
-                )
-                pack.seek(0)
-                subprocess.run(
-                    git_args("--git-dir", str(self.metadata), "index-pack", "--stdin", "--strict"),
-                    cwd="/",
-                    stdin=pack,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    env=GIT_ENV,
-                    check=True,
-                    timeout=30,
-                )
-        except (OSError, subprocess.SubprocessError) as error:
-            raise Denied("source import failed or exceeded its bounds") from error
+        transfer_pack(self.metadata, self.metadata, self.directory, base, alternate=objects)
         self.entries(base, scan=False)
         self.command("update-ref", TASK_REF, base, "0" * len(base))
         self.command("worktree", "add", str(self.worktree), "task")
@@ -196,17 +182,27 @@ class Broker:
         return self.command("rev-parse", "--verify", TASK_REF).decode().strip()
 
     def edit(self, base: str, path: str, expected: str, replacement: str) -> str:
+        return self.combine(base, [(path, expected, replacement)], allow_empty=True)
+
+    def combine(
+        self, base: str, replacements: list[tuple[str, str, str]], *, allow_empty: bool = False
+    ) -> str:
         originals = {name: oid for name, oid, _ in self.entries(base, scan=False)}
-        if originals.get(path) != expected:
-            raise Denied("expected blob does not match the base")
-        self.worktree.joinpath(path).write_text(replacement, encoding="utf-8", newline="")
-        git("-C", str(self.worktree), "add", "--", path)
+        paths = [path for path, _, _ in replacements]
+        if len(set(paths)) != len(paths):
+            raise Denied("candidate patches overlap")
+        for path, expected, replacement in replacements:
+            change_path(path)
+            if originals.get(path) != expected:
+                raise Denied("expected blob does not match the base")
+            self.worktree.joinpath(path).write_text(replacement, encoding="utf-8", newline="")
+        git("-C", str(self.worktree), "add", "--", *paths)
         tree = git("-C", str(self.worktree), "write-tree").decode().strip()
         changed = self.command(
             "diff-tree", "-r", "-z", "--no-commit-id", "--name-only", f"{base}^{{tree}}", tree
-        )
-        if changed not in {b"", os.fsencode(path) + b"\0"}:
-            raise Denied("candidate includes changes outside the approved path")
+        ).split(b"\0")[:-1]
+        if set(changed) != {os.fsencode(path) for path in paths} and (changed or not allow_empty):
+            raise Denied("candidate diff does not match the approved paths")
         return tree
 
     def snapshot(self, tree: str, destination: Path) -> None:
@@ -242,3 +238,68 @@ class Broker:
     def advance(self, base: str, commit: str) -> None:
         if self.original_ref != commit:
             self.command("update-ref", TASK_REF, commit, base)
+
+
+def transfer_pack(
+    source: Path,
+    destination: Path,
+    workspace: Path,
+    revision: str,
+    *,
+    alternate: Path | None = None,
+    exclude: str | None = None,
+) -> None:
+    if not OID.fullmatch(revision) or (exclude and not OID.fullmatch(exclude)):
+        raise Denied("invalid pack revision")
+    data = revision + "\n" + (f"^{exclude}\n" if exclude else "")
+    environment = GIT_ENV.copy()
+    if alternate is not None:
+        environment["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = str(alternate)
+    try:
+        with TemporaryFile(dir=workspace) as pack:
+            subprocess.run(
+                [
+                    "/usr/bin/prlimit",
+                    f"--fsize={MAX_PACK}",
+                    "--",
+                    *git_args("--git-dir", str(source), "pack-objects", "--stdout", "--revs"),
+                ],
+                cwd="/",
+                input=data.encode(),
+                stdout=pack,
+                stderr=subprocess.DEVNULL,
+                env=environment,
+                check=True,
+                timeout=30,
+            )
+            pack.seek(0)
+            subprocess.run(
+                git_args("--git-dir", str(destination), "index-pack", "--stdin", "--strict"),
+                cwd="/",
+                stdin=pack,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=GIT_ENV,
+                check=True,
+                timeout=30,
+            )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise Denied("Git pack transfer failed or exceeded its bounds") from error
+
+
+def inactive_target(source: Path, branch: str, expected: str) -> None:
+    if source_head(source, branch) != expected:
+        raise Denied("integration target moved")
+    ref = os.fsencode(f"branch refs/heads/{branch}")
+    records = git("-C", str(source), "worktree", "list", "--porcelain", "-z").split(b"\0")
+    if ref in records:
+        raise Denied("integration target is checked out in a worktree")
+
+
+def publish_candidate(broker: Broker, source: Path, branch: str, base: str, commit: str) -> None:
+    inactive_target(source, branch, base)
+    target = source / ".git"
+    check_object_store(target / "objects")
+    transfer_pack(broker.metadata, target, broker.directory, commit, exclude=base)
+    inactive_target(source, branch, base)
+    git("--git-dir", str(target), "update-ref", f"refs/heads/{branch}", commit, base)

@@ -73,6 +73,45 @@ Use the `codex` route for a compact plan. Review its result and supply its versi
 Use `model-cancel request VERSION` from another terminal to interrupt an active cloud turn. Paused requests require a new approval before retry. The ledger retains reservations when provider usage is unknown, including after a process interruption, and caps each request at two attempts.
 
 
+## Build and integrate an approved workflow
+
+Use `index-refresh BRANCH` to capture tracked supported files from the current checkout. The index reports the Git revision and dirty overlay digest. `index-query graph QUERY` returns bounded source spans. Use `index-embed` to populate the local embedding cache in batches and `index-query hybrid QUERY` to use cached vectors in ranking. No index operation sends files to a cloud provider.
+
+Run `workflow-roles` for the role input and output contracts. Submit a JSON manifest with `workflow-submit ID FILE`. Each node names its role, predecessor IDs, and role-specific input. `plan` can reference an accepted cloud plan from this project or be `null` for an owner-authored workflow.
+
+```json
+{
+  "branch": "main",
+  "plan": null,
+  "nodes": [
+    {
+      "id": "requirements",
+      "role": "requirements",
+      "dependencies": [],
+      "input": {"checks": ["Retention is nine days."]}
+    },
+    {
+      "id": "design",
+      "role": "architecture",
+      "dependencies": ["requirements"],
+      "input": {"path": "settings.py"}
+    }
+  ]
+}
+```
+
+Approve using `workflow-approve ID VERSION DIGEST`, then run `workflow-run ID NEW_VERSION`. The scheduler runs at most two independent nodes together, serializes same-path work and sandbox tests, and blocks descendants of failed nodes. `workflow-pause ID VERSION` lets the current batch settle before pausing. Reapprove a paused workflow before resuming.
+
+A patch node supplies the path, expected Git blob ID and replacement. To integrate it, add `testing`, `review`, and `security` nodes that directly depend on that patch and set their input `target` to its node ID. Create a local destination branch at the indexed base and leave it unchecked out. For a completed workflow:
+
+1. Use `integrate-propose ID WORKFLOW_ID DESTINATION_BRANCH`.
+2. Run `integrate-validate ID` to prove the combined tree passes the base-owned validator.
+3. Review the evidence, then use `integrate-approve ID VERSION DIGEST`.
+4. Run `integrate-apply ID NEW_VERSION 'fix: update retention policy'` to advance the destination branch with a compare-and-swap check.
+
+Run these commands with the same project CLI prefix. Integration leaves the checked-out branch and files alone. An interrupted ref update is reconciled by comparing the recorded commit to the actual destination ref.
+
+
 ## Design
 
 Read the [requirements and provider evidence](docs/requirements.md), [runtime design](docs/architecture.md), [threat model](docs/threat-model.md) and [delivery gates](docs/roadmap.md). The [storage and scheduling decision](docs/adr/0001-local-execution.md) records migration triggers. [Engineering rules](AGENTS.md) apply to future work.

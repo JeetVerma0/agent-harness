@@ -8,4 +8,4 @@ select = ["E4", "E7", "E9", "F", "I"]
 [tool.mypy]
 python_version = "3.11"
 strict = true
-files = ["agent_harness", "tests"]
+files = ["agent_harness", "tests", "benchmarks"]
