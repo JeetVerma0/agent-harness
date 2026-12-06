@@ -17,6 +17,24 @@ SQLite schema version 2 adds local changes and their events. Restart revokes an 
 
 Phase 2 handles existing local branches, regular files and a fixed Python validator. Source ref freshness is checked immediately before advancing the private ref. That check and the private ref update span two repositories. Source integration, repository subprocess output retention, durable storage quotas across accumulated worktrees, and power-loss tests remain outside this slice.
 
-The Phase 2 acceptance run measured 6,602,752 bytes peak sandbox memory for a clean build and 23,785,472 bytes for the process-limit fixture, both within the 2 GiB cgroup cap. The latter consumed 0.319 seconds of worker CPU. The 1,000-task regression run measured 26,208 KiB coordinator peak RSS against 256 MiB, 3.48 seconds elapsed, 2.96 seconds coordinator CPU and 4,472,360 bytes in live SQLite files. Phase 3 requires owner approval.
+The Phase 2 acceptance run measured 6,602,752 bytes peak sandbox memory for a clean build and 23,785,472 bytes for the process-limit fixture, both within the 2 GiB cgroup cap. The latter consumed 0.319 seconds of worker CPU. The 1,000-task regression run measured 26,208 KiB coordinator peak RSS against 256 MiB, 3.48 seconds elapsed, 2.96 seconds coordinator CPU and 4,472,360 bytes in live SQLite files. The owner subsequently approved Phase 3 and all remaining roadmap slices, subject to sequential validation.
 
 The final `scripts/check` run passed Ruff lint and format checks, strict mypy for 11 sources, and all 12 acceptance tests in 167.932 seconds. This includes the 240 Phase 1 SIGKILL trials.
+
+## Phase 3
+
+The Phase 3 branch adds migration 3, model request approval and plan acceptance, durable attempt IDs and usage, an Ollama adapter and a Codex text-only app-server broker. Work continues from Phase 2 commit `308b4ac`.
+
+The initial loopback capture for Codex 0.174.0 declared zero tools. A synthetic live request then succeeded with 5,768 input and 19 output tokens. A second synthetic plan through the HTTPS allowlist used 5,796 input and 101 output tokens and resumed its saved app-server thread. The user home and repository are outside the provider's mount namespace. The relay permits only `chatgpt.com:443` and `auth.openai.com:443`. Model output is treated as data.
+
+Ollama classified three labeled synthetic inputs correctly. The 1,024-dimensional embedding gave the related pair cosine 0.7766 and the distractor 0.3760. Ollama runs as an external daemon. The harness serializes its own calls and requests 4,096-token CPU inference with model unload between requests. It cannot control other clients of the daemon.
+
+Cloud token limits are admission and acceptance budgets. App-server reported more than 4,000 input tokens for a short packet because the provider adds its own instructions. The broker reserves 12,000 tokens per attempt, reports observed usage when present, and retains the reservation if no reliable counters arrive. Updating the Codex binary requires repeating the compatibility and wire checks.
+
+The CLI live fixture completed a local summary and embedding with 59 input and 15 output tokens in 12.388 seconds. The cloud CLI plan used 5,796 input and 90 output tokens in 6.430 seconds and was accepted by digest. A second cloud CLI turn was cancelled after its turn ID was saved. No usage receipt arrived, so the 12,000-token reservation stayed in its ledger. Model session identifiers are omitted from this public checkpoint.
+
+A separate Ollama probe sampled 3,183,220 KiB peak aggregate daemon and runner RSS, 3,186,108,660 bytes of loaded model allocation and zero reported VRAM. This is a sampled observation against the 8 GiB target, including the daemon and runner. The probe exposed a two-sentence extractive summary. The adapter now constrains the schema to an enumerated set of complete source sentences and rejects other output.
+
+A semantic holdout exposed a second issue after the one-sentence constraint. The generic prompt could quote an incidental sentence instead of the reported incident. The incident-focused prompt passed four labeled synthetic cases with distractors. The previously failed case also passed through the final end-to-end summary and embedding adapter, with 94 input and 14 output tokens.
+
+Phase 3 release gates passed Ruff lint and formatting, strict mypy, 18 tests including the 240 Phase 1 crash trials, and a focused six-test rerun after the incident-prompt correction. The complete regression run took 194.350 seconds. Phase 4 is next.

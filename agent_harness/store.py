@@ -73,6 +73,43 @@ PRAGMA user_version = 2;
 """
 
 
+MODEL_SCHEMA = """
+CREATE TABLE model_job (
+    id TEXT PRIMARY KEY,
+    version INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    route TEXT NOT NULL,
+    packet TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    expires INTEGER,
+    approval_policy INTEGER,
+    result TEXT,
+    error TEXT
+);
+CREATE TABLE model_attempt (
+    job TEXT NOT NULL REFERENCES model_job(id),
+    number INTEGER NOT NULL,
+    charged INTEGER NOT NULL,
+    thread TEXT,
+    turn TEXT,
+    input INTEGER,
+    cached INTEGER,
+    output INTEGER,
+    latency_ms INTEGER,
+    PRIMARY KEY(job, number)
+);
+CREATE TABLE model_event (
+    seq INTEGER PRIMARY KEY,
+    job TEXT NOT NULL REFERENCES model_job(id),
+    version INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    timestamp INTEGER NOT NULL,
+    UNIQUE(job, version)
+);
+PRAGMA user_version = 3;
+"""
+
+
 class Task(TypedDict):
     id: str
     path: str
@@ -117,7 +154,14 @@ def open_db(directory: Path) -> sqlite3.Connection:
             except sqlite3.Error:
                 db.rollback()
                 raise
-        elif version != 2:
+            version = 2
+        if version == 2:
+            try:
+                db.executescript("BEGIN IMMEDIATE;\n" + MODEL_SCHEMA + "\nCOMMIT;")
+            except sqlite3.Error:
+                db.rollback()
+                raise
+        elif version != 3:
             raise Denied("unsupported state schema version")
         return db
     except BaseException:

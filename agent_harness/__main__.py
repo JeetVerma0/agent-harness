@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import TypeAlias
 
 from .changes import ChangeEvent, ChangeView, LocalChanges, view
+from .codex_provider import CodexConfig
+from .model_jobs import JobEvent, ModelJobs
 from .store import Event, Task, TaskStore, open_db, register, registered_root
 from .workspace import Denied, exclusive, file_size, private_directory, project_directory
 
@@ -110,11 +112,44 @@ async def dispatch_change(changes: LocalChanges, request: dict[str, object]) -> 
             raise Denied("unknown local change operation")
 
 
+async def dispatch_model(
+    jobs: ModelJobs, request: dict[str, object]
+) -> dict[str, object] | list[JobEvent]:
+    key = str(field(request, "id", str))
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", key):
+        raise Denied("invalid operation key")
+    match request.get("op"):
+        case "model-submit":
+            job = jobs.submit(
+                key, str(field(request, "route", str)), str(field(request, "packet", str))
+            )
+        case "model-show":
+            job = jobs.job(key)
+        case "model-events":
+            return jobs.history(key, int(field(request, "after", int)))
+        case "model-approve":
+            job = jobs.approve(
+                key, int(field(request, "version", int)), str(field(request, "digest", str))
+            )
+        case "model-run":
+            job = await jobs.run(key, int(field(request, "version", int)))
+        case "model-cancel":
+            job = jobs.cancel(key, int(field(request, "version", int)))
+        case "model-accept":
+            job = jobs.accept(
+                key, int(field(request, "version", int)), str(field(request, "digest", str))
+            )
+        case _:
+            raise Denied("unknown model operation")
+    return jobs.view(job)
+
+
 async def handle(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
     store: TaskStore,
     changes: LocalChanges,
+    models: ModelJobs,
 ) -> None:
     response: dict[str, object]
     try:
@@ -125,6 +160,8 @@ async def handle(
             operation = request.get("op") if isinstance(request, dict) else None
             if isinstance(operation, str) and operation.startswith("change-"):
                 response = {"result": await dispatch_change(changes, request)}
+            elif isinstance(operation, str) and operation.startswith("model-"):
+                response = {"result": await dispatch_model(models, request)}
             else:
                 response = {"result": dispatch(store, request)}
         except Denied as error:
@@ -143,7 +180,7 @@ async def handle(
         writer.close()
 
 
-async def serve(directory: Path) -> None:
+async def serve(directory: Path, provider_config: CodexConfig | None = None) -> None:
     private_directory(directory)
     with exclusive(directory / "coordinator.lock"), closing(open_db(directory)) as db:
         project = registered_root(db)
@@ -159,12 +196,16 @@ async def serve(directory: Path) -> None:
             store.recover()
             changes = LocalChanges(db, directory, root_fd)
             changes.recover()
-            await listen(directory, store, changes)
+            models = ModelJobs(db, directory, provider_config)
+            models.recover()
+            await listen(directory, store, changes, models)
         finally:
             os.close(root_fd)
 
 
-async def listen(directory: Path, store: TaskStore, changes: LocalChanges) -> None:
+async def listen(
+    directory: Path, store: TaskStore, changes: LocalChanges, models: ModelJobs
+) -> None:
     socket_path = directory / "control.sock"
     socket_path.unlink(missing_ok=True)
     stop = asyncio.Event()
@@ -173,7 +214,7 @@ async def listen(directory: Path, store: TaskStore, changes: LocalChanges) -> No
         loop.add_signal_handler(sig, stop.set)
     try:
         server = await asyncio.start_unix_server(
-            lambda reader, writer: handle(reader, writer, store, changes),
+            lambda reader, writer: handle(reader, writer, store, changes, models),
             path=socket_path,
             limit=MAX_MESSAGE,
         )
@@ -187,7 +228,7 @@ async def listen(directory: Path, store: TaskStore, changes: LocalChanges) -> No
 
 async def request(directory: Path, payload: dict[str, str | int]) -> object:
     private_directory(directory)
-    async with asyncio.timeout(100):
+    async with asyncio.timeout(135):
         reader, writer = await asyncio.open_unix_connection(
             directory / "control.sock", limit=1 << 20
         )
@@ -210,7 +251,9 @@ def parser() -> argparse.ArgumentParser:
     commands = cli.add_subparsers(dest="command", required=True)
     commands.add_parser("doctor")
     commands.add_parser("register").add_argument("root", type=Path)
-    commands.add_parser("serve")
+    server = commands.add_parser("serve")
+    server.add_argument("--codex-bin", type=Path)
+    server.add_argument("--codex-auth-file", type=Path)
     commands.add_parser("events").add_argument("--after", type=int, default=0)
     for name in ("submit", "show", "approve", "run", "cancel"):
         command = commands.add_parser(name)
@@ -236,6 +279,19 @@ def parser() -> argparse.ArgumentParser:
             command.add_argument("tree")
         if name == "commit":
             command.add_argument("message")
+    submit_model = commands.add_parser("model-submit")
+    submit_model.add_argument("id")
+    submit_model.add_argument("route", choices=("codex", "ollama"))
+    submit_model.add_argument("packet_file", type=Path)
+    for name in ("show", "events", "approve", "run", "cancel", "accept"):
+        command = commands.add_parser(f"model-{name}")
+        command.add_argument("id")
+        if name == "events":
+            command.add_argument("--after", type=int, default=0)
+        if name in {"approve", "run", "cancel", "accept"}:
+            command.add_argument("version", type=int)
+        if name in {"approve", "accept"}:
+            command.add_argument("digest")
     return cli
 
 
@@ -281,10 +337,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "register":
             register(state, args.project, args.root)
         elif args.command == "serve":
-            asyncio.run(serve(directory))
+            if (args.codex_bin is None) != (args.codex_auth_file is None):
+                raise Denied("configure both the Codex binary and official sign-in file")
+            provider = (
+                CodexConfig(args.codex_bin.resolve(strict=True), args.codex_auth_file.absolute())
+                if args.codex_bin is not None
+                else None
+            )
+            asyncio.run(serve(directory, provider))
         else:
             payload: dict[str, str | int] = {"op": args.command}
-            for key in ("id", "path", "version", "after", "branch", "expected", "tree", "message"):
+            for key in (
+                "id",
+                "path",
+                "version",
+                "after",
+                "branch",
+                "expected",
+                "tree",
+                "message",
+                "route",
+                "digest",
+            ):
                 if hasattr(args, key):
                     payload[key] = getattr(args, key)
             if args.command == "change-prepare":
@@ -293,6 +367,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if len(data) > 4096:
                     raise Denied("replacement exceeds 4096 bytes")
                 payload["replacement"] = data.decode("utf-8")
+            if args.command == "model-submit":
+                with args.packet_file.open("rb") as stream:
+                    data = stream.read(2049)
+                if len(data) > 2048:
+                    raise Denied("model packet exceeds 2048 bytes")
+                payload["packet"] = data.decode("utf-8")
             print(json.dumps(asyncio.run(request(directory, payload))))
         return 0
     except (OSError, Denied, sqlite3.Error, TimeoutError, ValueError) as error:

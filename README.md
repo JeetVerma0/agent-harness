@@ -1,6 +1,6 @@
 # Agent Harness
 
-A local-first engineering runtime for one developer working across independent repositories. The current release provides offline task recovery and local Git changes with sandboxed validation and explicit approval.
+A local-first engineering runtime for one developer working across independent repositories. The current release provides offline task recovery local Git changes with sandboxed validation, and approved model-assisted planning.
 
 ## Run the offline slice
 
@@ -53,6 +53,24 @@ python3 -m agent_harness --project local-change change-validate tune
 Review the validation result and diff before approving. Use the returned version and tree in `change-approve tune VERSION TREE`, then use the new version in `change-commit tune VERSION 'fix: adjust runtime configuration'`. Each command takes the same `python3 -m agent_harness --project local-change` prefix. The commit lands on the private task branch under the project's state directory. The source branch and its working files are untouched. Use `change-show`, `change-events` and `change-cancel tune VERSION` to inspect or cancel work.
 
 Run the development gates from the repository root after installing the [pinned tools](requirements-dev.txt) into a virtual environment. With the environment active, run `scripts/check`. Phase 2 acceptance requires the actual Linux sandbox. A missing user manager or unavailable kernel control prevents validation.
+
+
+## Run an approved model task
+
+A model receives the UTF-8 packet you supply, up to 2,048 bytes. Review the exact packet before approving its digest. The coordinator never assembles repository files into a packet in this slice.
+
+For a local extractive incident summary, start a coordinator normally with the two documented Ollama models already available on loopback. For cloud planning, pass `--codex-bin PATH` with the native Codex CLI **0.174.0** executable and `--codex-auth-file PATH` with its private, official file-backed sign-in. The harness mounts only that credential file read-only into the provider. Complete sign-in renewal through Codex if the provider reports an authentication failure.
+
+```bash
+python3 -m agent_harness --project demo model-submit request ollama /path/to/packet.txt
+python3 -m agent_harness --project demo model-show request
+python3 -m agent_harness --project demo model-approve request VERSION PACKET_DIGEST
+python3 -m agent_harness --project demo model-run request NEW_VERSION
+```
+
+Use the `codex` route for a compact plan. Review its result and supply its version and artifact digest to `model-accept request VERSION RESULT_DIGEST`. Approving a packet authorizes the selected model call. Accepting a plan stores the decision without executing the plan.
+
+Use `model-cancel request VERSION` from another terminal to interrupt an active cloud turn. Paused requests require a new approval before retry. The ledger retains reservations when provider usage is unknown, including after a process interruption, and caps each request at two attempts.
 
 
 ## Design

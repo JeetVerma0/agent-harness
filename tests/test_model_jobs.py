@@ -1,0 +1,250 @@
+"""Provider policy, usage and interrupted-job regression tests."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
+from unittest import IsolatedAsyncioTestCase, TestCase
+from unittest.mock import patch
+
+from agent_harness import model_jobs, ollama_provider
+from agent_harness.codex_provider import AppServer, CodexConfig, ProviderStopped, parse_plan
+from agent_harness.model_egress import relay
+from agent_harness.model_jobs import ModelJobs
+from agent_harness.store import open_db
+from agent_harness.workspace import Denied
+
+PACKET = "The temporary storage volume is full."
+PLAN = {"summary": "Free local storage.", "steps": ["Review retained fixture files."]}
+
+FAKE_PROVIDER = r"""
+import json,sys
+scenario=sys.argv[1]
+def emit(**msg):
+    print(json.dumps(msg), flush=True)
+for line in sys.stdin:
+    msg=json.loads(line)
+    key=msg.get('id')
+    op=msg['method']
+    if op=='initialize':
+        emit(id=key,result={'userAgent':'Codex fixture'})
+    elif op in {'thread/start','thread/resume'}:
+        thread='thread-fixture'
+        if op=='thread/resume':
+            thread=msg['params']['threadId']
+            if thread=='gone':
+                emit(id=key,error={'message':'thread not found'})
+                continue
+        emit(id=key,result={'thread':{'id':thread},'approvalPolicy':'never',
+            'instructionSources':[],'model':'gpt-6.2-sol',
+            'sandbox':{'type':'readOnly','networkAccess':False}})
+    elif op=='turn/start':
+        emit(id=key,result={'turn':{'id':'turn-fixture'}})
+        if scenario=='interrupt':
+            continue
+        if scenario=='quota':
+            emit(method='error',params={'threadId':'thread-fixture','turnId':'turn-fixture',
+                'error':{'codexErrorInfo':'usageLimitExceeded'}})
+            emit(method='turn/completed',params={'threadId':'thread-fixture',
+                'turn':{'id':'turn-fixture','status':'failed'}})
+            continue
+        if scenario=='tools':
+            emit(id=92,method='item/commandExecution/requestApproval',params={})
+            continue
+        text='{"summary":"Free local storage.","steps":["Review retained fixture files."]}'
+        if scenario=='malformed':
+            text='{"summary":1}'
+        emit(method='item/completed',params={'threadId':'thread-fixture','turnId':'turn-fixture',
+            'item':{'type':'agentMessage','text':text}})
+        emit(method='thread/tokenUsage/updated',params={'threadId':'thread-fixture',
+            'turnId':'turn-fixture','tokenUsage':{'last':{'inputTokens':20,
+                'outputTokens':6,'cachedInputTokens':3}}})
+        emit(method='turn/completed',params={'threadId':'thread-fixture',
+            'turn':{'id':'turn-fixture','status':'completed'}})
+    elif op=='turn/interrupt':
+        emit(id=key,result={})
+"""
+
+
+@asynccontextmanager
+async def fake_app(scenario: str) -> AsyncIterator[AppServer]:
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        FAKE_PROVIDER,
+        scenario,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+    )
+    try:
+        yield AppServer(process)
+    finally:
+        if process.returncode is None:
+            process.terminate()
+        await process.wait()
+
+
+class ProviderTests(IsolatedAsyncioTestCase):
+    async def test_protocol_lifecycle_schema_and_interrupt(self) -> None:
+        for scenario, expected in (
+            ("quota", "quota"),
+            ("malformed", "schema"),
+            ("tools", "unapproved tool"),
+            ("interrupt", "interrupted"),
+        ):
+            async with fake_app(scenario) as app:
+                await app.initialize()
+                thread = await app.thread(None)
+                self.assertEqual(await app.thread(thread), thread)
+                stop = asyncio.Event()
+
+                def checkpoint(turn: str) -> None:
+                    self.assertEqual(turn, "turn-fixture")
+                    if scenario == "interrupt":
+                        stop.set()
+
+                with self.assertRaisesRegex(ProviderStopped, expected):
+                    await app.plan(thread, PACKET, checkpoint, stop)
+        self.assertEqual(parse_plan(json.dumps(PLAN)), PLAN)
+
+    async def test_proxy_rejects_other_hosts_and_dials_only_the_allowed_target(self) -> None:
+        calls: list[tuple[str, int]] = []
+
+        async def remote(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            writer.write(await reader.read(32))
+            await writer.drain()
+            writer.close()
+
+        host = await asyncio.start_server(remote, "127.0.0.1", 0)
+        async with host:
+            port = host.sockets[0].getsockname()[1]
+
+            async def dial(
+                name: str, target_port: int
+            ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+                calls.append((name, target_port))
+                return await asyncio.open_connection("127.0.0.1", port)
+
+            proxy = await asyncio.start_server(
+                lambda reader, writer: relay(reader, writer, dial),
+                "127.0.0.1",
+                0,
+                limit=8192,
+            )
+            async with proxy:
+                proxy_port = proxy.sockets[0].getsockname()[1]
+                for target, allowed in (
+                    ("127.0.0.1:443", False),
+                    ("chatgpt.com.evil.example:443", False),
+                    ("chatgpt.com:8443", False),
+                    ("chatgpt.com:443", True),
+                ):
+                    reader, writer = await asyncio.open_connection("127.0.0.1", proxy_port)
+                    try:
+                        writer.write(f"CONNECT {target} HTTP/1.1\r\n\r\n".encode())
+                        result = await reader.readuntil(b"\r\n\r\n")
+                        self.assertIn(b"200" if allowed else b"403", result)
+                        if allowed:
+                            writer.write(b"synthetic payload")
+                            await writer.drain()
+                            self.assertEqual(await reader.readexactly(17), b"synthetic payload")
+                    finally:
+                        writer.close()
+                        await writer.wait_closed()
+                self.assertEqual(calls, [("chatgpt.com", 443)])
+
+    async def test_approved_packet_quota_recovery_and_missing_thread(self) -> None:
+        with TemporaryDirectory() as name:
+            directory = Path(name)
+            with closing(open_db(directory)) as db, patch.object(CodexConfig, "check"):
+                jobs = ModelJobs(db, directory, CodexConfig(Path("/fixture"), Path("/fixture")))
+                initial = jobs.submit("request", "codex", PACKET)
+                with self.assertRaisesRegex(Denied, "approval"):
+                    await jobs.run(initial.id, initial.version)
+                with self.assertRaisesRegex(Denied, "stale"):
+                    jobs.approve(initial.id, initial.version, "wrong")
+                ready = jobs.approve(initial.id, initial.version, initial.digest)
+                with patch.object(model_jobs, "codex", side_effect=lambda *_: fake_app("quota")):
+                    paused = await jobs.run(ready.id, ready.version)
+                self.assertEqual(paused.status, "paused")
+                self.assertIn("quota", paused.error or "")
+                self.assertEqual(jobs.attempts(initial.id)[0]["charged"], 12_000)
+
+                # A disappeared rollout is reconstructed from the same approved packet.
+                with db:
+                    db.execute("UPDATE model_attempt SET thread='gone' WHERE job='request'")
+                ready = jobs.approve(paused.id, paused.version, paused.digest)
+                with patch.object(model_jobs, "codex", side_effect=lambda *_: fake_app("ok")):
+                    complete = await jobs.run(ready.id, ready.version)
+                self.assertEqual(complete.status, "completed")
+                self.assertEqual(jobs.attempts(initial.id)[1]["charged"], 26)
+                self.assertEqual(jobs.attempts(initial.id)[1]["cached"], 3)
+                digest = jobs.view(complete)["result_digest"]
+                self.assertEqual(
+                    jobs.accept(complete.id, complete.version, str(digest)).status, "accepted"
+                )
+
+    async def test_restart_preserves_unknown_charge_and_requires_renewed_approval(self) -> None:
+        with TemporaryDirectory() as name, closing(open_db(Path(name))) as db:
+            jobs = ModelJobs(db, Path(name), None)
+            proposed = jobs.submit("offline", "ollama", PACKET)
+            approved = jobs.approve(proposed.id, proposed.version, proposed.digest)
+            with db:
+                jobs.update(approved, "running")
+                db.execute(
+                    "INSERT INTO model_attempt(job,number,charged) VALUES ('offline',1,5000)"
+                )
+            jobs.recover()
+            recovered = jobs.job(proposed.id)
+            self.assertEqual(recovered.status, "paused")
+            self.assertEqual(jobs.attempts(proposed.id)[0]["charged"], 5000)
+            self.assertIsNone(jobs.attempts(proposed.id)[0]["input"])
+            with self.assertRaisesRegex(Denied, "approval"):
+                await jobs.run(recovered.id, recovered.version)
+            with self.assertRaisesRegex(Denied, "credential"):
+                jobs.submit("restricted", "ollama", "fixture " + "gh" + "p_" + "X" * 36)
+
+
+class OllamaContractTests(TestCase):
+    def test_summary_semantics_and_embedding_validation(self) -> None:
+        generation: dict[str, Any] = {
+            "model": "qwen3:4b",
+            "done_reason": "stop",
+            "prompt_eval_count": 60,
+            "eval_count": 10,
+            "response": json.dumps({"summary": PACKET}),
+        }
+        embedding = {
+            "model": "qwen3-embedding:0.6b",
+            "prompt_eval_count": 12,
+            "embeddings": [[1.0] + [0.0] * 1023],
+        }
+        with patch.object(ollama_provider, "request", side_effect=[generation, embedding]):
+            result = ollama_provider.local_summary(PACKET)
+        self.assertEqual(result["summary"], PACKET)
+        self.assertEqual(result["input"], 72)
+        generation["response"] = '{"summary":"A fabricated text example."}'
+        with (
+            patch.object(ollama_provider, "request", return_value=generation),
+            self.assertRaisesRegex(Denied, "source-grounding"),
+        ):
+            ollama_provider.local_summary(PACKET)
+
+    def test_multiple_sentences_cannot_pass_as_the_summary(self) -> None:
+        packet = PACKET + " A build fixture failed."
+        response = {
+            "model": "qwen3:4b",
+            "done_reason": "stop",
+            "response": json.dumps({"summary": packet}),
+        }
+        with (
+            patch.object(ollama_provider, "request", return_value=response),
+            self.assertRaisesRegex(Denied, "source-grounding"),
+        ):
+            ollama_provider.local_summary(packet)
