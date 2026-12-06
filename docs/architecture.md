@@ -1,0 +1,68 @@
+# Runtime design
+
+The first supported topology has one trusted owner and one coordinator per active project. CLI commands submit typed requests over a user-private Unix socket. The coordinator owns scheduling and durable transitions. Closing a client leaves committed work recoverable. Domain code depends on storage, repository, provider and executor interfaces; adapters own SDK types, subprocesses and credentials.
+
+```mermaid
+flowchart LR
+  CLI --> Coordinator
+  Coordinator --> State[(Project SQLite)]
+  Coordinator --> Context
+  Context --> Index[(Project index)]
+  Coordinator --> Policy
+  Policy --> Provider[Provider broker]
+  Policy --> Executor[Isolated command worker]
+  Policy --> Git[Trusted Git broker]
+  Provider --> Cloud[Codex app-server]
+  Provider --> Local[Ollama loopback]
+  Git --> Worktree
+  Executor --> Worktree
+```
+
+## Agents and handoffs
+
+A role is a versioned configuration instantiated for a task attempt. Store instructions, provider/model selector, allowed operations, project/role memory namespace, schemas and budgets separately for each role. The following are initial ceilings. Effective rights intersect role, task, owner policy and sandbox capability.
+
+| Role | Input → accepted output | Capability |
+|---|---|---|
+| Master orchestrator | approved goal + states → ready IDs or escalation | deterministic scheduler, no shell |
+| Requirements | request → constraints and acceptance cases | read approved context |
+| Architecture | constraints + boundaries → decision proposal | read symbols and design |
+| Planning | approved design → acyclic tasks and checks | propose dependencies |
+| Backend | assigned server scope → patch and rationale | propose scoped edits |
+| Frontend | assigned UI scope → patch and rationale | propose scoped edits |
+| Testing | acceptance cases + candidate → test patch and observed run IDs | propose tests, request sandbox run |
+| Review | immutable diff + evidence → findings and verdict | read, separate attempt |
+| Security | permitted diff + policy → defensive findings and fixes | read-only static review |
+| Documentation | approved behavior and evidence → documentation diff | propose scoped docs |
+
+Instantiate only roles required by the approved plan. Each attempt loads its manifest and committed memory, receives one handoff, returns schema-checked artifacts, then releases resources. Memory entries carry origin revision, evidence span, author role and expiry. Revalidate stale claims; sharing requires a coordinator-mediated artifact reference.
+
+Handoff envelope requires schema version, project, task, attempt, parent artifact digests, base revision, goal, allowed paths, checks, budget and deadline. Result contains status, artifact digests, evidence, usage and unresolved questions. Validate IDs, scope, schema and revision before accepting. Model-authored IDs cannot mint approvals. Supervisor validates role output and passes only required references to successors.
+
+## Scheduling, persistence and recovery
+
+Plan approval binds a DAG digest. Reject cycles and missing predecessors. Dispatch ready tasks in stable priority/creation order after reserving CPU, memory, provider and path-conflict slots. Serialize integration. Replan on overlapping changes or stale base.
+
+Task states progress from proposed through approved, ready, running, validating, awaiting integration and completed. Rejection/cancellation terminates pending work. Dependency failure blocks descendants. Transient errors enter retry-wait with capped jitter and provider retry-after; two retries per task by default. Auth failure, quota expiry without a reset time, uncertain side effects and exhausted budgets pause for intervention. Persist deadline and retry count across restarts.
+
+Project DB holds projects, plans, tasks, dependencies, attempts, leases, policy versions, approvals, memory, artifacts, effect intents, events and usage reservations. Store immutable large artifacts by content digest in a private directory; fsync and atomically publish before committing references. Garbage collect unreferenced blobs after a grace interval. Each transition checks expected version and lease generation, updates snapshot, and appends event and any effect intent in one transaction. Unique logical operation keys prevent duplicate dispatch records. External calls occur after commit.
+
+On startup acquire lock, fence expired workers, kill surviving worker groups and reconcile intents against actual refs, artifacts or provider status. If a remote operation may have succeeded and cannot be queried, pause with evidence. Never promise exactly-once inference. Persist thread/turn IDs when issued. Resume only with matching policy, project and context scope; otherwise reconstruct from accepted artifacts. Cancel by fencing new effects, interrupting turn, terminating the worker cgroup after grace, recording partial results and reconciling any in-flight operation. A completed effect remains in history.
+
+## Providers and context
+
+Provider adapters expose capabilities, start, event stream, interrupt and optional resume/usage. Embedding is a separate batched interface. Route hashes, classification by fixed rules, scheduling and tests through deterministic tools first. Route bounded summaries, metadata and commit suggestions to local Qwen after validation; escalate ambiguous output only within approved cloud scope. Route design, difficult patches and review to Codex. Reserve estimated input plus maximum output per task/role before dispatch; charge actual usage when available, flag estimates and retain conservative reservations for ambiguous calls. No automatic paid fallback.
+
+Prefer app-server stdio for structured turns, interruptions and approval requests. Generate protocol types against the installed CLI, test negotiation and reject unsupported permissions/events. The official SDK is a simpler candidate for sequential jobs; richer event and permission control justifies the app-server integration cost. Run the provider against a sanitized staging directory with only the approved packet, tools disabled or brokered, no inherited project configuration or plugins. Treat its patch as data. Confirm confinement end-to-end before enabling cloud work. [App-server](https://developers.openai.com/codex/app-server/) · [Codex SDK](https://developers.openai.com/codex/sdk/)
+
+Index each approved repository snapshot plus explicit dirty overlay by path and content hash. Walk allowlisted regular files, skipping generated, binary, ignored and sensitive paths. Diff manifests after startup and filesystem events; remove deleted edges/chunks and update affected importers atomically by index generation. Start with Python AST for definitions/imports and lexical search for other languages. Evaluate pinned Tree-sitter grammars per language for syntax spans and incremental parsing. Resolved, heuristic and unknown references retain distinct confidence. Derive candidate test links from imports, naming and observed runs; annotate declared architecture boundaries. Track task dependencies separately from code edges.
+
+Queries include symbol definition, callers, module neighbors, related tests, changed spans and top relevant chunks, all bound to project, revision and source locations. Assemble from task goal, changed symbols, lexical hits and bounded graph traversal; merge optional semantic hits using reciprocal rank fusion. Index code, approved documents and memories separately. Chunk by symbol, cap by bytes/tokens. Store embeddings keyed by source digest, model digest and chunker version. Bound exact cosine scans by candidate set and benchmark recall. Deduplicate overlapping spans, pack by relevance and remaining budget, preserving signatures, changed lines and provenance. Compress lower-ranked text locally; retrieve originals for decisions. Cache by project, revision/overlay, role, policy, model and query version. Recheck disclosure policy on cache reads. Track provider prompt-cache usage only if reported.
+
+## Git and interfaces
+
+Create projects in an owner-selected empty destination or register existing repositories by canonical identity. For unborn repositories request explicit initial content before establishing a base commit. Snapshot dirty state as read-only context with owner consent; never stash or overwrite it implicitly. Git broker creates a task branch and worktree from the approved SHA. Workers see a scoped copy without writable Git metadata. Broker checks patch paths, expected blobs, modes and size, stages intended hunks only, scans staged objects, runs project checks in isolation and records exact tree, commands and exits. Skip empty commits. Approval binds tree, base, checks and destination; revalidate after rebase/conflict or target movement. Integrate with expected-old ref checks and refuse unsafe updates to checked-out dirty branches. Roll back integrated work via reviewed revert. Retain failed worktrees until owner-authorized cleanup.
+
+Future GitHub adapter uses official gh authentication only in the broker, validates host/repository and permits authorized PRs, issue updates and checkpoint-only pushes; scan all outgoing objects. Correlate effects by branch, commit and recorded remote IDs. Bind CI results to head SHA, require branch protections and owner integration approval. A checkpoint branch can preserve authorized source changes; execution state requires a separate consistent backup.
+
+Start with standard Python types internally; evaluate Pydantic for strict versioned boundary validation. Defer FastAPI, React/TypeScript and React Flow to an authenticated loopback dashboard consuming the same commands and event cursor as CLI. MCP would add another tool trust surface; adopt only for a named integration. Docker could supply reproducible build images later; the host daemon socket must never enter workers. Structured local events precede any opt-in OpenTelemetry export.
