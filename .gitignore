@@ -1,1 +1,36 @@
 __pycache__/
+
+# Runtime state and workspace-private configuration
+.agent-harness/
+.agents/
+.aws/
+.codex/
+.ssh/
+.gnupg/
+.env
+.env.*
+!.env.example
+.netrc
+.npmrc
+.pypirc
+auth.json
+credentials.json
+*.sqlite*
+*.db
+*.db-*
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+
+# Local dependency and test artifacts
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage*
+build/
+dist/
+*.egg-info/

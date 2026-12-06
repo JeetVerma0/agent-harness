@@ -35,3 +35,7 @@ The default state location is `~/.agent-harness`. Pass `--state /private/path` b
 Read the [requirements and provider evidence](docs/requirements.md), [runtime design](docs/architecture.md), [threat model](docs/threat-model.md) and [delivery gates](docs/roadmap.md). The [storage and scheduling decision](docs/adr/0001-local-execution.md) records migration triggers. [Engineering rules](AGENTS.md) apply to future work.
 
 The [session checkpoint](docs/checkpoint.md) records the current implementation, measurements and next approval gate.
+
+## Publishing milestones
+
+Enable the checked-in hooks in a trusted clone with `git config --local core.hooksPath .githooks`. Configure your GitHub-provided noreply email with `git config --local user.email YOUR_NOREPLY_EMAIL`. The staged check reads committed candidates from the index. The pre-push check inspects branch histories for private paths, common credential patterns and public-safe commit email addresses. Review staged changes and validate each milestone before publishing. Pattern checks supplement manual review and can miss credentials.
