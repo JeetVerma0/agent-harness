@@ -16,14 +16,20 @@ from contextlib import closing
 from pathlib import Path
 from typing import TypeAlias, cast
 
-from .backup import create_backup, restore_backup
+from .backup import create_backup, restore_backup, revoke_recipient
 from .changes import ChangeEvent, ChangeView, LocalChanges, view
 from .codex_provider import CodexConfig
+from .crypto_policy import keygen
+from .dashboard import serve_dashboard
+from .git_change import git
 from .github_remote import GithubCLI, RemoteEffects
 from .integration import Integration
 from .model_jobs import JobEvent, ModelJobs
 from .ollama_provider import embed_texts, embedding_identity
+from .release_policy import evaluate as evaluate_release
+from .release_policy import revoke_signer
 from .repository_index import Mode, source_snapshot
+from .sensitive import SECRET
 from .store import Event, Task, TaskStore, open_db, register, registered_root
 from .workflow import ROLES, Workflow
 from .workspace import Denied, exclusive, file_size, private_directory, project_directory
@@ -283,6 +289,49 @@ def dispatch_remote(remote: RemoteEffects, message: dict[str, object]) -> object
             raise Denied("unknown remote operation")
 
 
+def dashboard_data(changes: LocalChanges, message: dict[str, object]) -> dict[str, object]:
+    db = changes.db
+    if message.get("op") == "dashboard-graph":
+        after = int(field(message, "after", int)) if "after" in message else 0
+        rows = db.execute(
+            "SELECT i.rowid AS cursor,i.path AS source,MIN(s.path) AS target "
+            "FROM repo_import i JOIN repo_source s ON i.module=s.module WHERE i.rowid>? "
+            "GROUP BY i.rowid ORDER BY i.rowid LIMIT 101",
+            (after,),
+        ).fetchall()
+        edges = [dict(row) for row in rows[:100]]
+        return {
+            "edges": edges,
+            "cursor": rows[min(99, len(rows) - 1)]["cursor"] if rows else after,
+            "more": len(rows) > 100,
+        }
+    rows = db.execute(
+        "SELECT id,version,status,digest FROM workflow ORDER BY rowid DESC LIMIT 30"
+    ).fetchall()
+    usage = db.execute(
+        "SELECT COUNT(*) AS attempts,COALESCE(SUM(charged),0) AS charged, "
+        "COALESCE(SUM(CASE WHEN input IS NULL OR output IS NULL THEN 1 ELSE 0 END),0) AS unknown "
+        "FROM model_attempt"
+    ).fetchone()
+    history = []
+    try:
+        raw = git("-C", str(changes.source), "log", "-20", "--format=%H%x00%s", "--")
+    except Denied:
+        raw = b""
+    for line in raw.splitlines():
+        commit, sep, subject = line.partition(b"\0")
+        if sep:
+            history.append(
+                {
+                    "commit": commit.decode("ascii", "replace"),
+                    "subject": "[redacted]"
+                    if SECRET.search(subject)
+                    else subject.decode("utf-8", "replace")[:240],
+                }
+            )
+    return {"workflows": [dict(row) for row in rows], "usage": dict(usage), "history": history}
+
+
 async def handle(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
@@ -310,6 +359,38 @@ async def handle(
                 response = {"result": await dispatch_workflow(workflow, integration, request)}
             elif isinstance(operation, str) and operation.startswith("remote-"):
                 response = {"result": dispatch_remote(remote, request)}
+            elif operation in {"dashboard-overview", "dashboard-graph"}:
+                response = {"result": dashboard_data(changes, request)}
+            elif operation == "release-check":
+                signing_key = (
+                    Path(str(field(request, "signing_key", str)))
+                    if "signing_key" in request
+                    else None
+                )
+                response = {
+                    "result": evaluate_release(
+                        integration,
+                        str(field(request, "id", str)),
+                        query_osv=request.get("query_osv") == 1,
+                        signing_key=signing_key,
+                    )
+                }
+            elif operation == "crypto-revoke-signer":
+                response = {
+                    "result": {
+                        "revoked": revoke_signer(
+                            changes.db, Path(str(field(request, "recipient", str)))
+                        )
+                    }
+                }
+            elif operation == "crypto-revoke":
+                response = {
+                    "result": {
+                        "revoked": revoke_recipient(
+                            changes.db, Path(str(field(request, "recipient", str)))
+                        )
+                    }
+                }
             elif operation == "backup-create":
                 response = {
                     "result": create_backup(
@@ -318,6 +399,7 @@ async def handle(
                         changes.source,
                         Path(str(field(request, "output", str))),
                         Path(str(field(request, "recipient", str))),
+                        str(field(request, "legacy", str)) if "legacy" in request else None,
                     )
                 }
             else:
@@ -423,6 +505,9 @@ def parser() -> argparse.ArgumentParser:
     cli.add_argument("--project")
     commands = cli.add_subparsers(dest="command", required=True)
     commands.add_parser("doctor")
+    dashboard = commands.add_parser("dashboard")
+    dashboard.add_argument("--port", type=int, default=0)
+    dashboard.add_argument("--launch-file", type=Path, required=True)
     commands.add_parser("register").add_argument("root", type=Path)
     server = commands.add_parser("serve")
     server.add_argument("--codex-bin", type=Path)
@@ -496,10 +581,19 @@ def parser() -> argparse.ArgumentParser:
     backup = commands.add_parser("backup-create")
     backup.add_argument("output", type=Path)
     backup.add_argument("recipient", type=Path)
+    backup.add_argument("--authorize-legacy-rsa", dest="legacy")
+    commands.add_parser("crypto-keygen").add_argument("key_directory", type=Path)
+    commands.add_parser("crypto-revoke").add_argument("recipient", type=Path)
+    commands.add_parser("crypto-revoke-signer").add_argument("recipient", type=Path)
     restore = commands.add_parser("backup-restore")
     restore.add_argument("archive", type=Path)
     restore.add_argument("keyfile", type=Path)
     restore.add_argument("destination", type=Path)
+    restore.add_argument("--authorize-legacy-rsa", dest="legacy")
+    release = commands.add_parser("release-check")
+    release.add_argument("id")
+    release.add_argument("--signing-key", type=Path)
+    release.add_argument("--query-osv", action="store_true")
     commands.add_parser("remote-issue").add_argument("number", type=int)
     for name in ("propose", "show", "approve", "publish", "reconcile", "ci"):
         command = commands.add_parser(f"remote-{name}")
@@ -548,17 +642,34 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise Denied("doctor takes no project")
             print(json.dumps(doctor(args.state.absolute())))
             return 0
+        if args.command == "dashboard":
+            if args.project is not None or not 0 <= args.port <= 65535:
+                raise Denied("dashboard binds only to an IPv4 loopback port and takes no project")
+
+            def call(directory: Path, payload: dict[str, str | int]) -> object:
+                return asyncio.run(request(directory, payload))
+
+            serve_dashboard(args.state.absolute(), call, args.port, args.launch_file.absolute())
+            return 0
         if args.project is None:
             raise Denied("--project is required")
         state = args.state.absolute()
         directory = project_directory(state, args.project)
         if len(os.fsencode(directory / "control.sock")) > 107:
             raise Denied("state path is too long for the Unix socket")
+        if args.command == "crypto-keygen":
+            print(json.dumps({"recipient": keygen(args.key_directory)}))
+            return 0
         if args.command == "backup-restore":
             print(
                 json.dumps(
                     restore_backup(
-                        state, args.project, args.archive, args.keyfile, args.destination
+                        state,
+                        args.project,
+                        args.archive,
+                        args.keyfile,
+                        args.destination,
+                        args.legacy,
                     )
                 )
             )
@@ -611,10 +722,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if len(data) > 2048:
                     raise Denied("model packet exceeds 2048 bytes")
                 payload["packet"] = data.decode("utf-8")
+            if args.command == "release-check":
+                if args.signing_key is not None:
+                    payload["signing_key"] = str(args.signing_key.absolute())
+                if args.query_osv:
+                    payload["query_osv"] = 1
             if args.command == "remote-propose":
                 payload["checks"] = json.dumps(args.checks)
             if args.command == "backup-create":
                 payload["output"] = str(args.output.absolute())
+                if args.legacy is not None:
+                    payload["legacy"] = args.legacy
+            if args.command in {"backup-create", "crypto-revoke", "crypto-revoke-signer"}:
                 payload["recipient"] = str(args.recipient.absolute())
             if args.command == "workflow-submit":
                 with args.manifest_file.open("rb") as stream:

@@ -22,3 +22,9 @@ Emit project-scoped events with task/attempt/role, monotonic duration, token res
 ## Decisions awaiting evidence
 
 Confirm app-server turn isolation, login refresh and limit reporting before sending project data. Measure local model schema accuracy and latency after warm-up. Validate kernel controls on the target Ubuntu installation before executing repo content. Determine acceptable cloud disclosure and backup key custody with the owner before enabling those features. If a gate fails, leave that capability disabled and record the evidence before revising its design or budget.
+
+## Product stages
+
+The numbered delivery slices above belong to Stage 1. Its default security policy and evidence limits are documented separately. Stage 1 ends with an engineering audit and reproducible baselines that distinguish packet counts from live provider usage.
+
+Stage 2 will add provider-independent engineering templates, minimal-input generation and reusable application workflows. Stage 3 reserves optional Hermes integration, verified procedural memory and independently usable features. Stage 4 reserves constrained replanning, failure fingerprinting and duplicate-attempt prevention. Later stages use comparative benchmarks and independent security reviews to choose improvements.

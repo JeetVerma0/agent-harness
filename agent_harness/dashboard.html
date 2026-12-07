@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Agent Harness</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <script src="/dashboard.js" defer></script>
+</head>
+<body>
+<main>
+  <header><h1>Agent Harness</h1><p id="status" role="status">Connecting to the coordinator…</p></header>
+  <nav>
+    <label>Project <select id="projects" disabled></select></label>
+    <button id="refresh" disabled>Refresh</button>
+  </nav>
+  <section><h2>Workflows and approvals</h2><div id="workflows"></div><pre id="detail"></pre></section>
+  <section>
+    <h2>Repository graph</h2>
+    <canvas id="graph-view" width="920" height="130" aria-label="Dependency graph preview"></canvas>
+    <ul id="graph" aria-label="Dependency edges"></ul><button id="more" disabled>Next edges</button>
+  </section>
+  <section><h2>Git history</h2><ul id="git"></ul></section>
+  <section><h2>Model usage</h2><p id="usage"></p></section>
+  <section><h2>Role configuration</h2><ul id="roles"></ul></section>
+</main>
+</body>
+</html>

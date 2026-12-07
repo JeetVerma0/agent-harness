@@ -17,6 +17,7 @@ from unittest import TestCase
 from test_local_change import GitFixture
 
 from agent_harness.changes import LocalChanges
+from agent_harness.crypto_policy import LEGACY_SUITE, PQ_SUITE, keygen
 from agent_harness.git_change import Broker, git
 from agent_harness.github_remote import GithubCLI, RemoteEffects, checked_checks
 from agent_harness.integration import Integration
@@ -64,6 +65,12 @@ class BackupAcceptance(GitFixture):
             timeout=15,
         )
         private.chmod(0o600)
+        key_directory = self.base / "pq"
+        keygen(key_directory)
+        pq_cert = key_directory / "recipient.pem"
+        pq_private = key_directory / "recipient.key"
+        rsa_archive = self.base / "legacy.cms"
+        reason = "Explicit synthetic legacy migration fixture"
         archive = self.base / "snapshot.cms"
         private_overlay = "unpublished overlay sentinel 4a47069"
         (self.root / "indexed.txt").write_text(private_overlay)
@@ -99,11 +106,26 @@ class BackupAcceptance(GitFixture):
                 "model-approve", "summary", version=request["version"], digest=request["digest"]
             )
             self.assertEqual(model["status"], "approved")
+            denied = self.rpc("backup-create", output=str(rsa_archive), recipient=str(cert))
+            self.assertIn("error", denied)
+            self.assertFalse(rsa_archive.exists())
+            allowed = self.rpc(
+                "backup-create", output=str(rsa_archive), recipient=str(cert), legacy=reason
+            )
+            self.assertEqual(allowed["result"]["suite"], LEGACY_SUITE)
             start = time.monotonic()
-            receipt = self.rpc("backup-create", output=str(archive), recipient=str(cert))
+            receipt = self.rpc("backup-create", output=str(archive), recipient=str(pq_cert))
             elapsed = time.monotonic() - start
             self.assertIn("result", receipt, receipt)
             self.assertEqual(receipt["result"]["assets"], 1)
+            self.assertEqual(receipt["result"]["suite"], PQ_SUITE)
+            self.assertIn("result", self.rpc("crypto-revoke", recipient=str(pq_cert)))
+            self.assertIn(
+                "error",
+                self.rpc(
+                    "backup-create", output=str(self.base / "revoked.cms"), recipient=str(pq_cert)
+                ),
+            )
             self.assertEqual(archive.stat().st_mode & 0o777, 0o600)
             self.assertNotIn(b"changed\n", archive.read_bytes())
             print(
@@ -118,11 +140,12 @@ class BackupAcceptance(GitFixture):
         data = bytearray(archive.read_bytes())
         data[-4] ^= 0x80
         tampered.write_bytes(data)
-        self.cli("backup-restore", str(tampered), str(private), str(destination), ok=False)
+        self.cli("backup-restore", str(tampered), str(pq_private), str(destination), ok=False)
+        self.cli("backup-restore", str(rsa_archive), str(private), str(destination), ok=False)
         self.assertFalse(destination.exists())
         self.assertFalse((self.state / "demo").exists())
         start = time.monotonic()
-        self.cli("backup-restore", str(archive), str(private), str(destination))
+        self.cli("backup-restore", str(archive), str(pq_private), str(destination))
         print(f"Fresh-profile restore: {time.monotonic() - start:.3f} s", flush=True)
         self.assertEqual(self.git("show-ref", "--head", root=destination), original)
         self.assertEqual((destination / "file").read_text(), "initial\n")
@@ -151,7 +174,22 @@ class BackupAcceptance(GitFixture):
         )
         self.assertEqual((destination / "indexed.txt").read_text(), "Committed documentation.\n")
         self.assertTrue(original_state.exists())
-        self.cli("backup-restore", str(archive), str(private), str(destination), ok=False)
+        self.cli("backup-restore", str(archive), str(pq_private), str(destination), ok=False)
+        legacy_destination = self.base / "legacy-source"
+        self.cli(
+            "backup-restore",
+            str(rsa_archive),
+            str(private),
+            str(legacy_destination),
+            "--authorize-legacy-rsa",
+            reason,
+            project="legacy",
+        )
+        with closing(sqlite3.connect(self.state / "legacy" / "state.sqlite3")) as db:
+            event = db.execute(
+                "SELECT reason FROM crypto_event WHERE operation='backup-restored'"
+            ).fetchone()
+            self.assertEqual(event[0], reason)
 
 
 class FakeGithub:

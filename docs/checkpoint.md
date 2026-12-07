@@ -60,3 +60,9 @@ Migration 5 adds durable GitHub intents, check receipts and issue snapshots. The
 The OpenSSL CMS AES-256-GCM fixture restored refs, state and the exact candidate into a fresh profile. Tampering was rejected. The final test also revoked pending mutation approvals and verified that the dirty index overlay was absent from the restored database bytes.
 
 The final suite passed 30 tests in 228.497 seconds, with Ruff lint and formatting, strict mypy and the Phase 1 crash matrix. Phase 6 is next.
+
+## Phase 6
+
+The local dashboard uses an expiring capability session and the CLI's coordinator commands. A headless Chrome run opened the one-time link and rendered the synthetic dependency graph. The release assessor binds an offline Python candidate's threat model, static checks, SBOM, dynamic validation and ML-DSA-65 signature to its exact Git revision. Unsupported profiles and missing evidence block readiness. Backup defaults to interoperable ML-KEM-768 CMS with AES-256-GCM. The migration fixture verified explicit RSA recovery, key revocation and signed evidence rotation.
+
+Ruff lint and format, strict mypy and 34 tests passed in 244.008 seconds. The sandbox and crash matrix remain in regression coverage. The authenticated dashboard paging test measures 100 graph edges. Stage 1's engineering audit and paired live standalone comparison are the next gate.

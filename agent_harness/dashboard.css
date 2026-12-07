@@ -1,0 +1,17 @@
+:root { color-scheme: dark; font-family: "Geist", "Inter", system-ui, sans-serif; background: #101723; color: #ecf2fc; }
+body { margin: 0; }
+main { width: min(68rem, 92vw); margin: 2.5rem auto; }
+header { border-bottom: 1px solid #3c4c64; }
+h1 { font-size: clamp(1.95rem, 5vw, 3rem); margin: 0; letter-spacing: -.04em; }
+h2 { font-size: 1.13rem; margin-top: 0; }
+nav { display: flex; gap: 1rem; align-items: center; margin: 1.15rem 0; }
+section { background: #182335; border: 1px solid #35475f; border-radius: .65rem; padding: 1.1rem; margin: .85rem 0; }
+li { margin-bottom: .4rem; overflow-wrap: anywhere; }
+button, select { background: #203652; border: 1px solid #5685af; color: inherit; border-radius: .4rem; padding: .4rem .7rem; }
+button:hover:not(:disabled) { background: #3a5b7a; }
+button:disabled { opacity: .6; }
+#workflows > div { display: flex; gap: .45rem; align-items: center; padding: .25rem 0; flex-wrap: wrap; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; font-family: "IBM Plex Mono", monospace; color: #b9cce1; }
+
+canvas { width: 100%; max-height: 36rem; background: #101b2a; border-radius: .4rem; }
+#graph { max-height: 14rem; overflow: auto; }

@@ -17,8 +17,16 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TypedDict, cast
 
+from .crypto_policy import (
+    LEGACY_SUITE,
+    PQ_SUITE,
+    backup_backend,
+    certificate_id,
+    legacy_reason,
+    suite_from_description,
+)
 from .git_change import GIT_ENV, MAX_PACK, OID, TASK_REF, Broker, check_object_store, git, git_args
-from .store import overlaps, registered_root
+from .store import open_db, overlaps, registered_root
 from .workspace import Denied, exclusive, private_directory, project_directory
 
 LIMIT = 256 * 1024**2
@@ -76,9 +84,9 @@ def require_space(path: Path, estimate: int) -> None:
         raise Denied("insufficient space for backup, staging and a second copy")
 
 
-def cms_description(path: Path) -> None:
+def cms_description(path: Path, binary: str, *, allow_rsa: bool) -> str:
     with subprocess.Popen(
-        ["/usr/bin/openssl", "cms", "-cmsout", "-inform", "DER", "-in", str(path), "-print"],
+        [binary, "cms", "-cmsout", "-inform", "DER", "-in", str(path), "-print"],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
@@ -87,16 +95,32 @@ def cms_description(path: Path) -> None:
     ) as process:
         assert process.stdout is not None
         try:
-            description = process.stdout.read(8192)
+            description = process.stdout.read(16_384)
         finally:
             if process.poll() is None:
                 process.terminate()
             process.wait(timeout=5)
-    if (
-        b"contentType: id-smime-ct-authEnvelopedData " not in description
-        or b"algorithm: aes-256-gcm " not in description
-    ):
-        raise Denied("unsupported or unauthenticated backup encryption suite")
+    return suite_from_description(description, allow_rsa=allow_rsa)
+
+
+def crypto_event(
+    db: sqlite3.Connection, operation: str, target: str, suite: str, reason: str | None
+) -> None:
+    with db:
+        db.execute(
+            "INSERT INTO crypto_event(operation,target,suite,reason,timestamp) VALUES(?,?,?,?,?)",
+            (operation, target, suite, reason, time.time_ns()),
+        )
+
+
+def revoke_recipient(db: sqlite3.Connection, certificate: Path) -> str:
+    recipient = certificate_id(certificate)
+    with db:
+        db.execute(
+            "INSERT OR IGNORE INTO revoked_recipient VALUES (?,?)", (recipient, time.time_ns())
+        )
+    crypto_event(db, "recipient-revoked", recipient, PQ_SUITE, None)
+    return recipient
 
 
 def asset_sources(db: sqlite3.Connection) -> list[tuple[str, str, str, str, str | None]]:
@@ -167,7 +191,12 @@ def snapshot_database(db: sqlite3.Connection, destination: Path) -> None:
 
 
 def create_backup(
-    db: sqlite3.Connection, state: Path, source: Path, destination: Path, recipient: Path
+    db: sqlite3.Connection,
+    state: Path,
+    source: Path,
+    destination: Path,
+    recipient: Path,
+    legacy: str | None = None,
 ) -> dict[str, object]:
     if destination.exists() or destination.is_symlink():
         raise Denied("backup destination already exists")
@@ -188,6 +217,15 @@ def create_backup(
     destination = destination.absolute()
     if not recipient.is_file() or not destination.parent.is_dir():
         raise Denied("backup requires a recipient certificate and existing output directory")
+    reason = legacy_reason(legacy)
+    binary = backup_backend(legacy=reason)
+    recipient_id = certificate_id(recipient)
+    if db.execute(
+        "SELECT 1 FROM revoked_recipient WHERE fingerprint=?", (recipient_id,)
+    ).fetchone():
+        raise Denied("backup recipient has been revoked")
+    if reason:
+        crypto_event(db, "legacy-export-authorized", recipient_id, LEGACY_SUITE, reason)
     require_space(destination.parent, LIMIT)
     require_space(state, LIMIT)
     with (
@@ -253,7 +291,7 @@ def create_backup(
             raise Denied("backup exceeds the snapshot limit")
         encrypted = Path(output_dir) / "payload.cms"
         run(
-            "/usr/bin/openssl",
+            binary,
             "cms",
             "-encrypt",
             "-binary",
@@ -267,7 +305,7 @@ def create_backup(
             "-out",
             str(encrypted),
         )
-        cms_description(encrypted)
+        suite = cms_description(encrypted, binary, allow_rsa=reason is not None)
         encrypted.chmod(0o600)
         with encrypted.open("rb") as handle:
             os.fsync(handle.fileno())
@@ -277,7 +315,15 @@ def create_backup(
             os.fsync(fd)
         finally:
             os.close(fd)
-        return {"bytes": destination.stat().st_size, "assets": len(assets), "format": FORMAT}
+        crypto_event(
+            db, "backup-created", recipient_id, suite, reason if suite == LEGACY_SUITE else None
+        )
+        return {
+            "bytes": destination.stat().st_size,
+            "assets": len(assets),
+            "format": FORMAT,
+            "suite": suite,
+        }
 
 
 def extract_archive(archive: Path, directory: Path) -> Manifest:
@@ -392,8 +438,10 @@ def no_registered_overlap(state: Path, source: Path) -> None:
 
 
 def restore_backup(
-    state: Path, name: str, artifact: Path, key: Path, source: Path
+    state: Path, name: str, artifact: Path, key: Path, source: Path, legacy: str | None = None
 ) -> dict[str, object]:
+    reason = legacy_reason(legacy)
+    binary = backup_backend(legacy=reason)
     state = state.absolute()
     project = project_directory(state, name)
     source = source.absolute()
@@ -417,9 +465,9 @@ def restore_backup(
         no_registered_overlap(state, source.resolve())
         directory = Path(name_tmp)
         archive = directory / "plain.tar"
-        cms_description(artifact)
+        suite = cms_description(artifact, binary, allow_rsa=reason is not None)
         run(
-            "/usr/bin/openssl",
+            binary,
             "cms",
             "-decrypt",
             "-binary",
@@ -464,6 +512,10 @@ def restore_backup(
             )
         database.chmod(0o600)
         os.link(database, project / "state.sqlite3")
+        with closing(open_db(project)) as restored:
+            crypto_event(
+                restored, "backup-restored", name, suite, reason if suite == LEGACY_SUITE else None
+            )
     return {
         "project": name,
         "source": str(source),

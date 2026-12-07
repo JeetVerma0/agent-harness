@@ -125,11 +125,18 @@ After an ambiguous response use `remote-reconcile ID`. The broker adopts a match
 
 ## Export and restore a project
 
-Provide an OpenSSL-compatible recipient certificate from a key pair you control. Keep its private key in a separate owner-private location. With the project coordinator running, use `backup-create OUTPUT.cms RECIPIENT_CERT.pem`. The CMS archive is encrypted with AES-256-GCM. It stores committed source refs, SQLite state and the Git objects needed to rebuild referenced local artifacts. Keep backups outside tracked source.
+Run `crypto-keygen FRESH_KEY_DIRECTORY` to generate a private ML-KEM-768 recipient key and an ML-DSA-65 issuer in an owner-private directory. Pin the reported certificate fingerprint through a trusted channel. Use `backup-create OUTPUT.cms RECIPIENT.pem` with the project coordinator running. The default CMS suite wraps the backup key with ML-KEM-768 and protects the contents using AES-256-GCM. Use a trusted OpenSSL 3.6 or newer for this profile. Set `AGENT_HARNESS_OPENSSL` to an absolute executable path if the system default is older. Keep the archive and keys outside tracked source.
 
 On the destination host, use `python3 -m agent_harness --state PATH --project NAME backup-restore INPUT.cms PRIVATE_KEY FRESH_SOURCE_PATH`. The state project and source paths must be new. The restore authenticates the archive before reading its members and verifies their digests before reconstructing state. Use archives from a trusted source. Recipient encryption authenticates content integrity but does not identify the sender.
 
 The archive excludes untracked files, dirty source overlays, repository indexes, credentials and Codex rollout files. Explicitly approved task packets and change artifacts are included. Rebuild the index and renew mutation approvals after restoring. To rotate the recipient key, restore into a fresh profile, export against the new certificate, and verify a second restore before retiring the old key. Store recovery material separately. An existing archive still needs the key for its original certificate.
+
+
+## Local dashboard and release policy
+
+With a project coordinator running, run `python3 -m agent_harness dashboard --launch-file ~/.agent-harness/dashboard.link` and open the one-time URL stored in the private state file. The dashboard binds to IPv4 loopback. It displays project workflows, review and approval state, roles, Git history, usage totals and paginated graph edges. Workflow commands use the same authorization checks as the CLI.
+
+Use `release-check INTEGRATION_ID --signing-key PATH/issuer.key` to assess a validated local integration. A report contains the exact commit and tree, security findings, a CycloneDX SBOM and, when all gates pass, an ML-DSA-65 attestation. The supported release profile is pure offline Python. Networked applications, password handling, unverified package installations and unsupported language profiles stay blocked until their evidence can be assessed. See the [default security policy](docs/security-policy.md) for migration, audit scope and external integration limits.
 
 
 ## Design

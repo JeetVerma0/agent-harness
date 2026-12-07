@@ -160,6 +160,22 @@ PRAGMA user_version=5;
 """
 
 
+SECURITY_SCHEMA = """
+CREATE TABLE crypto_event (
+    seq INTEGER PRIMARY KEY, operation TEXT NOT NULL, target TEXT NOT NULL, suite TEXT NOT NULL,
+    reason TEXT, timestamp INTEGER NOT NULL
+);
+CREATE TABLE revoked_recipient(
+    fingerprint TEXT PRIMARY KEY, timestamp INTEGER NOT NULL
+);
+CREATE TABLE release_report(
+    integration TEXT PRIMARY KEY REFERENCES integration(id),
+    commit_oid TEXT NOT NULL, policy INTEGER NOT NULL, report TEXT NOT NULL
+);
+PRAGMA user_version=6;
+"""
+
+
 class Task(TypedDict):
     id: str
     path: str
@@ -230,7 +246,14 @@ def open_db(directory: Path) -> sqlite3.Connection:
             except sqlite3.Error:
                 db.rollback()
                 raise
-        elif version != 5:
+            version = 5
+        if version == 5:
+            try:
+                db.executescript("BEGIN IMMEDIATE;\n" + SECURITY_SCHEMA + "\nCOMMIT;")
+            except sqlite3.Error:
+                db.rollback()
+                raise
+        elif version != 6:
             raise Denied("unsupported state schema version")
         return db
     except BaseException:
