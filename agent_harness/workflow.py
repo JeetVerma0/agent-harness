@@ -9,10 +9,10 @@ import re
 import sqlite3
 import time
 from dataclasses import dataclass
-from typing import Any, TypedDict, cast
+from typing import Any, NotRequired, TypedDict, cast
 
 from .changes import LocalChanges
-from .git_change import OID, change_path
+from .git_change import OID, change_path, source_head
 from .repository_index import RepositoryIndex
 from .sensitive import SECRET
 from .workspace import Denied
@@ -103,6 +103,7 @@ class Manifest(TypedDict):
     branch: str
     plan: str | None
     nodes: list[Node]
+    combined_validation: NotRequired[bool]
 
 
 def key(value: object) -> str:
@@ -116,7 +117,12 @@ def read_manifest(text: str) -> Manifest:
         data = json.loads(text)
     except ValueError as error:
         raise Denied("workflow manifest is not JSON") from error
-    if not isinstance(data, dict) or data.keys() != {"branch", "plan", "nodes"}:
+    if (
+        not isinstance(data, dict)
+        or data.keys()
+        not in ({"branch", "plan", "nodes"}, {"branch", "plan", "nodes", "combined_validation"})
+        or ("combined_validation" in data and data["combined_validation"] is not True)
+    ):
         raise Denied("workflow manifest does not match version one")
     branch, plan, nodes = data["branch"], data["plan"], data["nodes"]
     if not isinstance(branch, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9/_-]{0,100}", branch):
@@ -157,7 +163,10 @@ def read_manifest(text: str) -> Manifest:
         target = node["input"].get("target")
         if target is not None and ROLES[index[target]["role"]].operation != "patch":
             raise Denied("review, testing and security targets must produce a candidate")
-    return {"branch": branch, "plan": plan, "nodes": typed}
+    manifest: Manifest = {"branch": branch, "plan": plan, "nodes": typed}
+    if data.get("combined_validation"):
+        manifest["combined_validation"] = True
+    return manifest
 
 
 def check_role(
@@ -215,11 +224,15 @@ class Workflow:
             raise Denied("workflow does not exist")
         return cast(sqlite3.Row, row)
 
-    def submit(self, name: str, manifest: str) -> dict[str, object]:
+    def submit(
+        self, name: str, manifest: str, *, committed: str | None = None, compiled: bool = False
+    ) -> dict[str, object]:
         key(name)
         if len(manifest.encode()) > 12_288 or SECRET.search(manifest.encode()):
             raise Denied("workflow manifest is too large or contains a likely credential")
         plan = read_manifest(manifest)
+        if plan.get("combined_validation") and not compiled:
+            raise Denied("combined-only validation requires the reviewed plan compiler")
         if (
             plan["plan"] is not None
             and self.db.execute(
@@ -229,15 +242,21 @@ class Workflow:
             is None
         ):
             raise Denied("the model plan must be accepted in this project")
-        state = self.db.execute("SELECT revision,overlay FROM repo_index_state").fetchone()
-        if state is None:
-            raise Denied("index the project before proposing a workflow")
+        if committed is None:
+            state = self.db.execute("SELECT revision,overlay FROM repo_index_state").fetchone()
+            if state is None:
+                raise Denied("index the project before proposing a workflow")
+            revision, overlay = state
+        else:
+            revision, overlay = committed, "committed"
+        if source_head(self.changes.source, plan["branch"]) != revision:
+            raise Denied("workflow base changed before submission")
         canonical = json.dumps(plan, sort_keys=True)
-        digest = approved_digest(canonical, state["revision"], state["overlay"])
+        digest = approved_digest(canonical, revision, overlay)
         with self.db:
             inserted = self.db.execute(
                 "INSERT OR IGNORE INTO workflow VALUES(?,?,?,?,?,1,'proposed')",
-                (name, canonical, digest, state["overlay"], state["revision"]),
+                (name, canonical, digest, overlay, revision),
             )
             if inserted.rowcount:
                 self.db.executemany(
@@ -257,6 +276,10 @@ class Workflow:
 
     def view(self, name: str) -> dict[str, object]:
         row = self.row(name)
+        manifest = read_manifest(row["manifest"])
+        routing = self.db.execute(
+            "SELECT scope FROM role_request WHERE job=?", (manifest["plan"],)
+        ).fetchone()
         tasks = [
             {"id": r[0], "status": r[1], "artifact": json.loads(r[2]) if r[2] else None}
             for r in self.db.execute(
@@ -270,7 +293,8 @@ class Workflow:
             "status": row["status"],
             "revision": row["revision"],
             "overlay": row["overlay"],
-            "manifest": json.loads(row["manifest"]),
+            "manifest": manifest,
+            "routing": json.loads(routing[0]) if routing and routing[0] else None,
             "nodes": tasks,
         }
 
@@ -305,6 +329,11 @@ class Workflow:
         return self.view(name)
 
     def fresh(self, row: sqlite3.Row) -> None:
+        if row["overlay"] == "committed":
+            branch = read_manifest(row["manifest"])["branch"]
+            if source_head(self.changes.source, branch) != row["revision"]:
+                raise Denied("workflow committed base changed")
+            return
         current = self.db.execute("SELECT revision,overlay FROM repo_index_state").fetchone()
         if current is None or (current["revision"], current["overlay"]) != (
             row["revision"],
@@ -342,8 +371,6 @@ class Workflow:
                     "overlay": packet["overlay"],
                 }
             case "patch":
-                from .git_change import source_head
-
                 if source_head(self.changes.source, branch) != revision:
                     raise Denied("source branch differs from the approved workflow revision")
                 identifier = self.change_id(name, node["id"])
@@ -367,6 +394,8 @@ class Workflow:
         tree = candidate.tree
         result: dict[str, object] = {"change": identifier, "tree": tree}
         if operation == "test":
+            if read_manifest(self.row(name)["manifest"]).get("combined_validation"):
+                return result | {"passed": None}
             if candidate.status == "prepared":
                 candidate = await self.changes.validate(identifier)
             if candidate.status not in {"validated", "approved", "committed"}:

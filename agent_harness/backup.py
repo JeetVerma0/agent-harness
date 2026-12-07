@@ -160,6 +160,7 @@ def snapshot_database(db: sqlite3.Connection, destination: Path) -> None:
                 "repo_source",
                 "repo_vector",
                 "repo_index_state",
+                "role_memory",
             ):
                 snapshot.execute(f"DELETE FROM {table}")
             for table, events, id_column, state in revocations:

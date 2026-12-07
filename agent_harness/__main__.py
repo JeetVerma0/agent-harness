@@ -16,13 +16,13 @@ from contextlib import closing
 from pathlib import Path
 from typing import TypeAlias, cast
 
-from . import engineering
+from . import dependency, engineering
 from .backup import create_backup, restore_backup, revoke_recipient
 from .changes import ChangeEvent, ChangeView, LocalChanges, view
 from .codex_provider import CodexConfig
 from .crypto_policy import keygen
 from .dashboard import serve_dashboard
-from .git_change import git
+from .git_change import git, source_head
 from .github_remote import GithubCLI, RemoteEffects
 from .integration import Integration
 from .model_jobs import JobEvent, ModelJobs
@@ -91,6 +91,33 @@ async def dispatch_change(changes: LocalChanges, request: dict[str, object]) -> 
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", key):
         raise Denied("invalid operation key")
     match operation:
+        case "change-remediate":
+            if request.get("query_osv") != 1:
+                raise Denied(
+                    "dependency repair requires authorization to send exact versions to OSV"
+                )
+            fix_branch = str(field(request, "branch", str))
+            revision = source_head(changes.source, fix_branch)
+            blob, lockfile = engineering.base_file(changes.source, revision, dependency.LOCKFILE)
+            fix, fix_replacement = await asyncio.to_thread(
+                dependency.candidate,
+                changes.directory,
+                str(field(request, "wheel", str)),
+                str(field(request, "sha256", str)),
+                lockfile,
+            )
+            if source_head(changes.source, fix_branch) != revision:
+                raise Denied("source changed while preparing dependency remediation")
+            return view(
+                await changes.prepare(
+                    key,
+                    fix_branch,
+                    dependency.LOCKFILE,
+                    blob,
+                    fix_replacement,
+                    fix=fix,
+                )
+            )
         case "change-prepare":
             branch, path, expected, replacement = (
                 field(request, name, str) for name in ("branch", "path", "expected", "replacement")
@@ -331,8 +358,38 @@ def dashboard_data(changes: LocalChanges, message: dict[str, object]) -> dict[st
         "GROUP BY COALESCE(r.role,'unassigned'),j.route ORDER BY 1,2"
     ).fetchall()
     activity = db.execute(
-        "SELECT workflow AS job,node,status,timestamp FROM workflow_event UNION ALL "
-        "SELECT job,NULL,status,timestamp FROM model_event ORDER BY timestamp DESC LIMIT 25"
+        "SELECT workflow AS job,node,status,timestamp,NULL AS role FROM workflow_event UNION ALL "
+        "SELECT e.job,NULL,e.status,e.timestamp,r.role FROM model_event e "
+        "LEFT JOIN role_request r ON r.job=e.job ORDER BY timestamp DESC LIMIT 25"
+    ).fetchall()
+    resources = db.execute(
+        "SELECT 'integration' AS operation,id,receipt FROM integration WHERE receipt IS NOT NULL "
+        "ORDER BY rowid DESC LIMIT 1"
+    ).fetchone()
+    if resources is None:
+        resources = db.execute(
+            "SELECT 'local change' AS operation,id,receipt FROM local_change WHERE receipt IS NOT NULL "
+            "ORDER BY rowid DESC LIMIT 1"
+        ).fetchone()
+    resource_view = None
+    if resources is not None:
+        receipt = json.loads(resources["receipt"])
+        resource_view = {
+            "operation": resources["operation"],
+            "id": resources["id"],
+            "peak_bytes": receipt.get("peak_bytes"),
+            "cpu_ns": receipt.get("cpu_ns"),
+        }
+    index = db.execute("SELECT revision,overlay FROM repo_index_state").fetchone()
+    project_roles = [
+        dict(row) for row in db.execute("SELECT role,route,tokens FROM role_settings ORDER BY role")
+    ]
+    running = db.execute(
+        "SELECT DISTINCT json_extract(n.value,'$.role') AS role FROM workflow w "
+        "JOIN json_each(w.manifest,'$.nodes') n JOIN workflow_node s "
+        "ON s.workflow=w.id AND s.id=json_extract(n.value,'$.id') WHERE s.status='running' "
+        "UNION SELECT r.role FROM role_request r JOIN model_job j ON r.job=j.id "
+        "WHERE j.status IN ('running','cancelling')"
     ).fetchall()
     security = []
     for report in db.execute(
@@ -371,6 +428,10 @@ def dashboard_data(changes: LocalChanges, message: dict[str, object]) -> dict[st
         "by_role": [dict(row) for row in by_role],
         "activity": [dict(row) for row in activity],
         "security": security,
+        "resources": resource_view,
+        "index": dict(index) if index else None,
+        "model_settings": project_roles,
+        "active_roles": [row[0] for row in running],
     }
 
 
@@ -415,14 +476,49 @@ async def handle(
                         else None,
                     )
                 }
+            elif operation == "engineering-triage":
+                response = {
+                    "result": models.view(
+                        engineering.triage(
+                            models, str(field(request, "id", str)), str(field(request, "goal", str))
+                        )
+                    )
+                }
             elif operation == "engineering-propose":
+                options = engineering.Routing(
+                    mode=str(request.get("execution", "auto")),
+                    selection=str(request.get("selection", "automatic")),
+                    indexing=str(request.get("indexing", "auto")),
+                    roles=tuple(filter(None, str(request.get("agents", "")).split(","))),
+                    paths=tuple(filter(None, str(request.get("paths", "")).split(","))),
+                    task_tokens=int(field(request, "task_tokens", int))
+                    if "task_tokens" in request
+                    else 0,
+                    workflow_tokens=int(field(request, "workflow_tokens", int))
+                    if "workflow_tokens" in request
+                    else 0,
+                    triage=str(request.get("triage", "")),
+                    escalate=str(request.get("escalate", "")),
+                )
+                branch = str(field(request, "branch", str))
+                mode, _ = engineering.classify(str(field(request, "goal", str)), options)
+                if options.indexing == "full" or (
+                    options.indexing == "auto"
+                    and (mode != "fast" or bool(options.triage))
+                    and not options.paths
+                    and changes.db.execute("SELECT 1 FROM repo_index_state").fetchone() is not None
+                ):
+                    await dispatch_index(
+                        workflow, store.root_fd, {"op": "index-refresh", "branch": branch}
+                    )
                 job = engineering.propose(
                     models,
                     workflow,
                     str(field(request, "id", str)),
-                    str(field(request, "branch", str)),
+                    branch,
                     str(field(request, "goal", str)),
                     str(request.get("memory", "")),
+                    options,
                 )
                 response = {"result": models.view(job)}
             elif operation == "engineering-draft":
@@ -590,6 +686,7 @@ def parser() -> argparse.ArgumentParser:
     dashboard.add_argument("--port", type=int, default=0)
     dashboard.add_argument("--launch-file", type=Path, required=True)
     commands.add_parser("register").add_argument("root", type=Path)
+    commands.add_parser("init-project").add_argument("root", type=Path)
     server = commands.add_parser("serve")
     server.add_argument("--codex-bin", type=Path)
     server.add_argument("--codex-auth-file", type=Path)
@@ -628,6 +725,12 @@ def parser() -> argparse.ArgumentParser:
     role_model.add_argument("role", choices=tuple(ROLES))
     role_model.add_argument("packet_file", type=Path)
     role_model.add_argument("--memory", default="")
+    repair = commands.add_parser("change-remediate")
+    repair.add_argument("id")
+    repair.add_argument("branch")
+    repair.add_argument("wheel")
+    repair.add_argument("sha256")
+    repair.add_argument("--query-osv", action="store_true", required=True)
     setting = commands.add_parser("role-configure")
     setting.add_argument("role", choices=("project", *ROLES))
     setting.add_argument("route", choices=("codex", "ollama"))
@@ -643,6 +746,18 @@ def parser() -> argparse.ArgumentParser:
     goal.add_argument("branch")
     goal.add_argument("goal")
     goal.add_argument("--memory", default="")
+    goal.add_argument("--execution", choices=("auto", "fast", "standard", "full"), default="auto")
+    goal.add_argument("--selection", choices=("automatic", "review", "manual"), default="automatic")
+    goal.add_argument("--indexing", choices=("auto", "full", "skip"), default="auto")
+    goal.add_argument("--agents", default="", help="comma-separated eligible edit roles")
+    goal.add_argument("--paths", default="", help="comma-separated repository-relative paths")
+    goal.add_argument("--task-tokens", type=int, default=0)
+    goal.add_argument("--workflow-tokens", type=int, default=0)
+    goal.add_argument("--triage", default="", help="completed same-goal local routing request")
+    goal.add_argument("--escalate", default="", help="previous same-goal Fast proposal")
+    triage = commands.add_parser("engineering-triage")
+    triage.add_argument("id")
+    triage.add_argument("goal")
     draft = commands.add_parser("engineering-draft")
     draft.add_argument("id")
     draft.add_argument("plan")
@@ -778,9 +893,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             )
             return 0
-        private_directory(state, create=args.command == "register")
-        if args.command == "register":
-            register(state, args.project, args.root)
+        private_directory(state, create=args.command in {"register", "init-project"})
+        if args.command in {"register", "init-project"}:
+            register(
+                state,
+                args.project,
+                args.root,
+                initialize=engineering.initialize if args.command == "init-project" else None,
+            )
         elif args.command == "serve":
             if (args.codex_bin is None) != (args.codex_auth_file is None):
                 raise Denied("configure both the Codex binary and official sign-in file")
@@ -817,6 +937,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "memory",
                 "text",
                 "plan",
+                "execution",
+                "selection",
+                "indexing",
+                "agents",
+                "paths",
+                "task_tokens",
+                "workflow_tokens",
+                "wheel",
+                "sha256",
+                "triage",
+                "escalate",
             ):
                 if hasattr(args, key):
                     payload[key] = getattr(args, key)
@@ -837,6 +968,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     payload["signing_key"] = str(args.signing_key.absolute())
                 if args.query_osv:
                     payload["query_osv"] = 1
+            if args.command == "change-remediate" and args.query_osv:
+                payload["query_osv"] = 1
             if args.command == "remote-propose":
                 payload["checks"] = json.dumps(args.checks)
             if args.command == "backup-create":

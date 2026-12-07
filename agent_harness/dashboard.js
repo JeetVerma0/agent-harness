@@ -6,6 +6,7 @@ let csrf = sessionStorage.getItem("ah_csrf") || "";
 let edgeCursor = 0;
 let reviewed = null;
 let generation = 0;
+let knownRoles = {};
 
 async function post(path, body) {
   const response = await fetch(path, {
@@ -70,8 +71,18 @@ async function graph() {
 function monitoring(data) {
   el("usage").textContent = `${data.usage.attempts} attempts · ${data.usage.charged} charged or reserved tokens · ${data.usage.unknown} unknown usage receipts`;
   list("by-role", data.by_role.map((row) => `${row.role} (${row.route}) · ${row.input} input (${row.cached} cached) · ${row.output} output · ${row.charged} charged or reserved · ${row.unknown} unknown`));
-  list("activity", data.activity.map((row) => `${new Date(row.timestamp / 1e6).toLocaleTimeString()} · ${row.job}${row.node ? ` / ${row.node}` : ""} · ${row.status}`));
+  list("activity", data.activity.map((row) => `${new Date(row.timestamp / 1e6).toLocaleTimeString()} · ${row.job}${row.node ? ` / ${row.node}` : ""}${row.role ? ` / ${row.role}` : ""} · ${row.status}`));
   list("security", data.security.length ? data.security.map((row) => `${row.integration} ${row.commit.slice(0, 10)} · ${row.ready_at_assessment ? "passed at assessment" : `${row.count} findings`} ${row.rules.join(", ")}`) : ["No release assessments recorded."]);
+  el("index-status").textContent = data.index ? `Indexed revision ${data.index.revision.slice(0, 10)}` : "No persistent index. Targeted retrieval is available.";
+  const resource = data.resources;
+  el("resources").textContent = resource ?
+    `${resource.operation} ${resource.id} · ${resource.peak_bytes === null ? "unknown memory peak" : `${(resource.peak_bytes / 1048576).toFixed(2)} MiB peak`} · ${resource.cpu_ns === null ? "unknown CPU usage" : `${(resource.cpu_ns / 1e9).toFixed(3)} s CPU`}` :
+    "No validation resource receipts.";
+  const settings = Object.fromEntries(data.model_settings.map((row) => [row.role, row]));
+  list("roles", Object.entries(knownRoles).map(([role, item]) => {
+    const configured = settings[role] || settings.project;
+    return `${role} · ${data.active_roles.includes(role) ? "active" : "idle"} · ${configured ? `${configured.route} / ${configured.tokens} tokens per request` : "default route"} · ${item.instruction}`;
+  }));
 }
 
 function button(label, action) {
@@ -93,8 +104,11 @@ async function refresh() {
   const data = await rpc("dashboard-overview");
   const roles = await rpc("workflow-roles");
   if (current !== generation) return;
+  knownRoles = roles;
+  if (el("model-role").options.length === 1) {
+    for (const role of Object.keys(roles)) el("model-role").add(new Option(role, role));
+  }
   list("git", data.history.map((row) => `${row.commit.slice(0, 10)} ${row.subject}`));
-  list("roles", Object.entries(roles).map(([role, item]) => `${role}: ${item.instruction}`));
   monitoring(data);
   el("workflows").replaceChildren(...data.workflows.map((item) => {
     const row = document.createElement("div");
@@ -105,6 +119,9 @@ async function refresh() {
       const detail = await rpc("workflow-show", {id: item.id});
       if (project.value !== selected) return;
       reviewed = {project: selected, id: item.id, version: detail.version, digest: detail.digest};
+      const nodeStates = Object.fromEntries(detail.nodes.map((node) => [node.id, node.status]));
+      list("workflow-dependencies", detail.manifest.nodes.map((node) =>
+        `${node.id} · ${node.role} · ${nodeStates[node.id]}${node.dependencies.length ? ` ← ${node.dependencies.join(", ")}` : ""}`));
       el("detail").textContent = JSON.stringify(detail, null, 2);
     }));
     const choice = {
@@ -150,6 +167,8 @@ async function start() {
   project.addEventListener("change", () => {
     reviewed = null;
     el("detail").textContent = "";
+    list("workflow-dependencies", []);
+    el("packet").textContent = "";
     refresh().catch((error) => { status.textContent = error.message; });
   });
   el("refresh").addEventListener("click", () => refresh().catch((error) => {
@@ -158,6 +177,23 @@ async function start() {
   el("more").addEventListener("click", () => graph().catch((error) => {
     status.textContent = error.message;
   }));
+  for (const [formId, operation] of [["engineering", "engineering-propose"], ["provider", "role-configure"]]) {
+    const form = el(formId);
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const current = generation;
+      const values = Object.fromEntries(new FormData(form));
+      if (formId === "provider") values.tokens = Number(values.tokens);
+      try {
+        const result = await rpc(operation, values);
+        if (current !== generation) return;
+        if (formId === "engineering") el("packet").textContent = JSON.stringify(result, null, 2);
+        else await refresh();
+      } catch (error) {
+        if (current === generation) status.textContent = error.message;
+      }
+    });
+  }
   await refresh();
   async function poll() {
     const current = generation;

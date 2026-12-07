@@ -314,3 +314,16 @@ class PolicyAcceptance(GitFixture):
             suite_from_description(header + tail, allow_rsa=False)
         with self.assertRaises(Denied):
             suite_from_description(header + b"      d.ori: \n" + tail, allow_rsa=True)
+        with self.assertRaises(Denied):
+            suite_from_description(
+                header + tail.replace(b"algorithm: aes-256-gcm", b"comment: aes-256-gcm"),
+                allow_rsa=True,
+            )
+
+    def test_pure_profile_rejects_unapproved_builtin_aliases(self) -> None:
+        for source in (b"value = __builtins__\n", b"value = exit\n"):
+            results = scan_python("module.py", source, set())
+            self.assertIn("unverified-builtin-reference", {item["rule"] for item in results})
+        self.assertEqual(
+            scan_python("module.py", b"def clamp(value):\n    return max(value, 0)\n", set()), []
+        )

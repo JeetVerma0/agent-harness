@@ -1,5 +1,7 @@
 # Stage 1 engineering audit
 
+This audit records the planning baseline at commit `972f993`. See the [session checkpoint](checkpoint.md) for the later Phase 7 and Phase 8 implementation and acceptance results. The planning evidence remains the baseline.
+
 ## Architecture and supported use
 
 Each active project has one coordinator, private SQLite state and an OS lock. CLI and authenticated loopback dashboard operations use the same Unix-socket commands. Workflow nodes have explicit contracts, dependency edges, bounded worktree effects, durable evidence and approvals. Retrieval uses revision-scoped lexical and symbol indexes, import edges and optional local embeddings. Unsupported dynamic dependencies remain unresolved. The Git broker assembles and validates an exact candidate tree before a compare-and-swap integration. A separate GitHub broker creates checkpoint branches and draft PRs after scoped approval.

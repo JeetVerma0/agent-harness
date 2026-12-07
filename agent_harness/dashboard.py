@@ -27,7 +27,15 @@ READ = {
     "workflow-show",
     "workflow-events",
 }
-ACTION = {"workflow-approve", "workflow-run", "workflow-pause", "model-cancel", "change-cancel"}
+ACTION = {
+    "workflow-approve",
+    "workflow-run",
+    "workflow-pause",
+    "model-cancel",
+    "change-cancel",
+    "engineering-propose",
+    "role-configure",
+}
 Rpc = Callable[[Path, dict[str, str | int]], object]
 
 

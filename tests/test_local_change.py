@@ -98,7 +98,7 @@ class LocalChangeAcceptance(GitFixture):
                 "INSERT INTO event(task, version, status, timestamp) VALUES ('old', 1, 'pending', 1)"
             )
         with closing(open_db(legacy)) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 7)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 8)
             self.assertEqual(
                 db.execute("SELECT status FROM task WHERE id = 'old'").fetchone()[0], "pending"
             )

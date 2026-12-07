@@ -1,6 +1,6 @@
 # Session checkpoint
 
-The latest status is in [Phase 7](#phase-7). Prior milestone records follow.
+The latest status is in [Phase 7 and 8 follow-through](#phase-7-and-8-follow-through). Prior milestone records follow.
 
 Phase 0 is published as `d441dc2`. Phase 1 is published as `c7097b5`. The [README](../README.md) contains clean-profile commands and the acceptance test entry point.
 
@@ -81,4 +81,16 @@ Schema 7 adds project and role provider settings, owner-managed role memory and 
 
 Ruff lint and formatting, strict mypy, JavaScript syntax and all 35 regression tests passed. The suite took 243.077 seconds and included the 240 offline SIGKILL trials. A separate live Codex fixture completed a five-node workflow and a validated commit on a separate branch, using 5,917 input and 76 output tokens. The source branch stayed unchanged. The authenticated 100-edge dashboard test measured 14.70 ms p95. The 1,000-task fixture peaked at 31,656 KiB RSS.
 
-Phase 8 is pending. Start with capability-specific release findings and project-scoped hash verification, advisory rescanning and sandboxed validation for dependency remediation. Preserve existing post-quantum defaults and block unsupported release profiles. A dedicated browser walkthrough of the new dashboard views and onboarding on a second host remain unverified. Phase 9 and Stage 2 remain on hold.
+The initial Phase 7 slice is published as `311bc69`.
+
+## Phase 7 and 8 follow-through
+
+An approved request now records Fast, Standard or Full execution with automatic, review or manual edit-role selection. A request can use an incrementally refreshed index or bounded committed-source retrieval. Optional Ollama advice has its own approval and usage receipt. Its charges and any authorized Fast-to-Standard escalation reduce the available workflow budget. Full mode adds explicitly scoped files, then validates interdependent files as a combined candidate. The browser displays activity, role status, resource receipts, indexed revision, dependency edges and release findings.
+
+Schema 8 adds a project-scoped dependency repair record. A locally supplied wheel must match its independent hash, package identity, offline source profile and advisory checks before the exact replacement and the base-owned validator run in the sandbox. A stale or mismatched receipt blocks the commit. The supported deployment profile remains pure offline Python. Release policy 2 adds a validation receipt digest to its attestation and reports observed capability requirements. The default ML-KEM-768/AES-256-GCM and ML-DSA-65 suites remain in force. Raw role memory is removed from portable backup snapshots.
+
+Live synthetic acceptance used one Full Codex turn to create two files and produce an approved commit on a separate branch. Codex reported 5,902 input tokens and 187 output tokens with 9.086 seconds of model latency. The sandbox used 9,650,176 bytes of peak memory. A separate live Qwen triage used 65 input tokens and 10 output tokens. Headless Chrome verified eight authenticated dashboard checks. The routing, dependency and release checks include negative tests for budget exhaustion, out-of-scope edits, hash mismatch, archive traversal, stale evidence, failed base validation and disallowed builtin references.
+
+The full regression run passed 38 tests in 259.704 seconds, including 240 SIGKILL trials. After the last dashboard and release changes, all nine focused dashboard, routing and security tests passed in 13.230 seconds. Ruff lint and formatting, strict mypy and JavaScript syntax passed. The 1,000-task run peaked at 32,600 KiB against the 256 MiB coordinator budget.
+
+Limitations include pinned provider integrations, bounded batches of up to six edits, a restricted dependency artifact profile, no dependency-backed or hosted release signing, and setup verified on the reference host. The latest security assessment used code review and targeted adversarial tests. External security audit and power-loss testing are unverified. Preserve the original planning baseline. Phase 9 and Stage 2 remain on hold.

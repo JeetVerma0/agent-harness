@@ -17,8 +17,21 @@ def configured(self, db, directory, config):
     initialize(self, db, directory, CodexConfig(Path('/fixture'), Path('/fixture')))
 ModelJobs.__init__ = configured
 model_jobs.exclusive = lambda *args: nullcontext()
+model_jobs.local_route = lambda packet: {'mode': 'standard', 'input': 75, 'output': 25}
 
 async def cloud(self, job, number, thread, stop):
+    if 'new application from scratch' in job.packet:
+        return {
+            'plan': {'summary': 'Add and test a small application.', 'steps': [
+                json.dumps({'path': 'app.py', 'before': '', 'after': 'def answer():\\n    return 42\\n'}),
+                json.dumps({'path': 'tests/test_app.py', 'before': '', 'after': (
+                    'import unittest\\nfrom app import answer\\n\\n'
+                    'class AnswerTest(unittest.TestCase):\\n'
+                    '    def test_answer(self):\\n        self.assertEqual(answer(), 42)\\n'
+                )}),
+            ]},
+            'usage': {'input': 6000, 'cached': 100, 'output': 100},
+        }
     path = 'validate.py' if 'unapproved validator' in job.packet else 'settings.py'
     assert 'retention' in job.packet
     return {
@@ -33,6 +46,150 @@ ModelJobs.cloud = cloud
 
 
 class EngineeringAcceptance(GitFixture):
+    def test_routing_advice_and_one_escalation_share_workflow_budget(self) -> None:
+        self.git("init", "-q", "-b", "main", "--template=")
+        self.git("config", "user.name", "Fixture")
+        self.git("config", "user.email", "fixture@example.invalid")
+        (self.root / "settings.py").write_text("def retention():\n    return 7\n")
+        self.git("add", "settings.py")
+        self.git("commit", "-qm", "test: initialize a routing fixture")
+        goal = "Change retention in settings.py to nine days."
+        with self.coordinator(bootstrap=MODEL_FIXTURE):
+            self.rpc("role-configure", role="orchestrator", route="ollama", tokens=5000)
+            route = self.task("engineering-triage", "triage", goal=goal)
+            ready = self.task(
+                "model-approve", "triage", version=route["version"], digest=route["digest"]
+            )
+            self.task("model-run", "triage", version=ready["version"])
+            args = {"branch": "main", "goal": goal, "paths": "settings.py"}
+            self.assertIn(
+                "error",
+                self.rpc(
+                    "engineering-propose",
+                    id="short",
+                    triage="triage",
+                    workflow_tokens=12000,
+                    **args,
+                ),
+            )
+            advised = self.task(
+                "engineering-propose", "advised", triage="triage", workflow_tokens=24000, **args
+            )
+            self.assertEqual(advised["routing"]["mode"], "standard")
+            self.assertEqual(advised["token_budget"], 23900)
+            fast = self.task("engineering-propose", "small", execution="fast", **args)
+            ready = self.task(
+                "model-approve", "small", version=fast["version"], digest=fast["digest"]
+            )
+            self.task("model-run", "small", version=ready["version"])
+            bigger = self.task(
+                "engineering-propose", "bigger", execution="standard", escalate="small", **args
+            )
+            self.assertEqual(bigger["token_budget"], 17900)
+            self.assertIn(
+                "error",
+                self.rpc(
+                    "engineering-propose",
+                    id="again",
+                    execution="standard",
+                    escalate="small",
+                    **args,
+                ),
+            )
+
+    def test_fresh_full_project_with_interdependent_added_files(self) -> None:
+        nested = self.root / "unregistered-nested"
+        self.cli("init-project", str(nested), project="nested", ok=False)
+        self.assertFalse(nested.exists())
+        project = self.base / "new"
+        self.cli("init-project", str(project), project="new")
+        self.git("branch", "deliver", root=project)
+        original = self.git("rev-parse", "main", root=project)
+        with self.coordinator(project="new", bootstrap=MODEL_FIXTURE):
+
+            def call(operation: str, **fields: str | int) -> object:
+                return self.rpc(operation, project="new", **fields).get("result")
+
+            job = call(
+                "engineering-propose",
+                id="request",
+                branch="main",
+                execution="auto",
+                goal="Compose a new application from scratch with a tested answer function.",
+                indexing="skip",
+                selection="manual",
+                agents="backend",
+                paths="app.py,tests/test_app.py",
+                task_tokens=12000,
+                workflow_tokens=12000,
+            )
+            assert isinstance(job, dict)
+            self.assertEqual(job["routing"]["mode"], "full")
+            self.assertEqual(job["routing"]["roles"], ["backend"])
+            self.assertEqual(job["token_budget"], 12000)
+            approved = call(
+                "model-approve", id="request", version=job["version"], digest=job["digest"]
+            )
+            assert isinstance(approved, dict)
+            done = call("model-run", id="request", version=approved["version"])
+            assert isinstance(done, dict)
+            call(
+                "model-accept", id="request", version=done["version"], digest=done["result_digest"]
+            )
+            draft = call("engineering-draft", id="app", plan="request")
+            assert isinstance(draft, dict)
+            self.assertTrue(draft["manifest"]["combined_validation"])
+            approved = call(
+                "workflow-approve", id="app", version=draft["version"], digest=draft["digest"]
+            )
+            assert isinstance(approved, dict)
+            done = call("workflow-run", id="app", version=approved["version"])
+            assert isinstance(done, dict)
+            self.assertEqual(done["status"], "completed")
+            self.assertTrue(
+                all(
+                    node["artifact"]["passed"] is None
+                    for node in done["nodes"]
+                    if node["id"].startswith("testing")
+                )
+            )
+            call("integrate-propose", id="release", workflow="app", branch="deliver")
+            checked = call("integrate-validate", id="release")
+            assert isinstance(checked, dict)
+            self.assertEqual(checked["status"], "validated", checked)
+            approved = call(
+                "integrate-approve",
+                id="release",
+                version=checked["version"],
+                digest=checked["digest"],
+            )
+            assert isinstance(approved, dict)
+            done = call(
+                "integrate-apply",
+                id="release",
+                version=approved["version"],
+                message="feat: add a tested application",
+            )
+            assert isinstance(done, dict)
+            self.assertEqual(done["status"], "integrated")
+        self.assertEqual(self.git("rev-parse", "main", root=project), original)
+        self.git("switch", "deliver", root=project)
+        with self.coordinator(project="new", bootstrap=MODEL_FIXTURE):
+            follow = self.rpc(
+                "engineering-propose",
+                project="new",
+                id="enhance",
+                branch="deliver",
+                goal="Add an answer feature to app.py",
+                execution="standard",
+                indexing="full",
+                selection="review",
+                agents="backend",
+            )
+            self.assertIn("result", follow, follow)
+            self.assertEqual(follow["result"]["routing"]["indexing"], "full")
+            self.assertIn("return 42", follow["result"]["packet"])
+
     def test_compile_review_validate_and_resume(self) -> None:
         self.git("init", "-q", "-b", "main", "--template=")
         self.git("config", "user.name", "Fixture")
@@ -115,9 +272,12 @@ class EngineeringAcceptance(GitFixture):
             self.assertEqual(applied["status"], "integrated")
             release = self.task("release-check", "delivery")
             self.assertFalse(release["release_ready"])
+            overview = self.rpc("dashboard-overview")["result"]
+            self.assertEqual(overview["resources"]["id"], "delivery")
+            self.assertGreater(overview["resources"]["peak_bytes"], 0)
             self.assertIn(
                 "missing-release-signature",
-                self.rpc("dashboard-overview")["result"]["security"][0]["rules"],
+                overview["security"][0]["rules"],
             )
         self.assertEqual(self.git("rev-parse", "main"), source)
         self.assertIn("return 9", self.git("show", "deliver:settings.py"))

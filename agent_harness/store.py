@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import time
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 from typing import Literal, TypedDict, cast
@@ -192,6 +193,16 @@ PRAGMA user_version=7;
 """
 
 
+DEPENDENCY_SCHEMA = """
+CREATE TABLE dependency_fix (
+    change_id TEXT PRIMARY KEY REFERENCES local_change(id),
+    wheel TEXT NOT NULL, sha256 TEXT NOT NULL, previous TEXT NOT NULL,
+    name TEXT NOT NULL, version TEXT NOT NULL
+);
+PRAGMA user_version=8;
+"""
+
+
 class Task(TypedDict):
     id: str
     path: str
@@ -272,7 +283,10 @@ def open_db(directory: Path) -> sqlite3.Connection:
             version = 6
         if version == 6:
             db.executescript("BEGIN IMMEDIATE;\n" + ROLE_SCHEMA + "\nCOMMIT;")
-        elif version != 7:
+            version = 7
+        if version == 7:
+            db.executescript("BEGIN IMMEDIATE;\n" + DEPENDENCY_SCHEMA + "\nCOMMIT;")
+        elif version != 8:
             raise Denied("unsupported state schema version")
         return db
     except BaseException:
@@ -289,41 +303,51 @@ def overlaps(left: Path, right: Path) -> bool:
     return left.is_relative_to(right) or right.is_relative_to(left)
 
 
-def register(state: Path, project: str, path: Path) -> None:
+def register(
+    state: Path, project: str, path: Path, *, initialize: Callable[[Path], None] | None = None
+) -> None:
     directory = project_directory(state, project)
-    root = path.resolve(strict=True)
+    root = path.resolve(strict=initialize is None)
     if overlaps(root, state.resolve()):
         raise Denied("project and state directories must be separate")
-    fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        info = os.fstat(fd)
-        with exclusive(state / "registration.lock"):
-            for entry in state.iterdir():
-                if not entry.is_dir() or entry == directory:
-                    continue
-                private_directory(entry)
-                other_file = entry / "state.sqlite3"
-                if not other_file.exists():
-                    continue
-                with closing(
-                    sqlite3.connect(other_file.as_uri() + "?mode=ro", uri=True)
-                ) as other_db:
-                    other_db.row_factory = sqlite3.Row
-                    version = other_db.execute("PRAGMA user_version").fetchone()[0]
-                    other = registered_root(other_db) if version else None
-                if other and (overlaps(root, other[0]) or (info.st_dev, info.st_ino) == other[1:]):
-                    raise Denied("project root overlaps an existing registration")
-            private_directory(directory, create=True)
-            with exclusive(directory / "coordinator.lock"), closing(open_db(directory)) as db, db:
-                existing = registered_root(db)
-                identity = (root, info.st_dev, info.st_ino)
+    with exclusive(state / "registration.lock"):
+        info = root.stat() if initialize is None else None
+        for entry in state.iterdir():
+            if not entry.is_dir() or entry == directory:
+                continue
+            private_directory(entry)
+            other_file = entry / "state.sqlite3"
+            if not other_file.exists():
+                continue
+            with closing(sqlite3.connect(other_file.as_uri() + "?mode=ro", uri=True)) as other_db:
+                other_db.row_factory = sqlite3.Row
+                version = other_db.execute("PRAGMA user_version").fetchone()[0]
+                other = registered_root(other_db) if version else None
+            if other and (
+                overlaps(root, other[0])
+                or (info is not None and (info.st_dev, info.st_ino) == other[1:])
+            ):
+                raise Denied("project root overlaps an existing registration")
+        private_directory(directory, create=True)
+        with exclusive(directory / "coordinator.lock"), closing(open_db(directory)) as db, db:
+            existing = registered_root(db)
+            if initialize is not None:
+                if existing is not None or path.is_symlink():
+                    raise Denied("initialization requires a new project name and destination")
+                initialize(root)
+            fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                current = os.fstat(fd)
+                identity = (root, current.st_dev, current.st_ino)
+                if info is not None and (info.st_dev, info.st_ino) != identity[1:]:
+                    raise Denied("project root changed during registration")
                 if existing and existing != identity:
                     raise Denied("project name already registered to a different root")
                 db.execute(
                     "INSERT OR IGNORE INTO project VALUES (1, ?, ?, ?)", (str(root), *identity[1:])
                 )
-    finally:
-        os.close(fd)
+            finally:
+                os.close(fd)
 
 
 class TaskStore:

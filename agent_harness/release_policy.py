@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import builtins
 import hashlib
 import json
 import re
@@ -21,7 +22,7 @@ from .integration import Integration
 from .publication import check_history
 from .workspace import Denied
 
-POLICY = 1
+POLICY = 2
 LOCK = re.compile(
     r"([A-Za-z0-9][-A-Za-z0-9_.]*)==([0-9][A-Za-z0-9.!+_-]*) --hash=sha256:([a-f0-9]{64})"
 )
@@ -71,6 +72,9 @@ PROFILE_IMPORTS = {
     "cryptography": "approved-crypto",
     "sqlite3": "authenticated-storage",
     "secrets": "credential-boundary",
+    "getpass": "argon2id",
+    "os": "host-environment-boundary",
+    "subprocess": "execution-boundary",
 }
 DYNAMIC = {
     "compile",
@@ -145,6 +149,7 @@ PURE_CALLS = {
     "sum",
     "tuple",
 }
+UNSAFE_BUILTINS = frozenset(vars(builtins)) - PURE_CALLS
 
 
 class Dependency(TypedDict):
@@ -230,6 +235,19 @@ def scan_python(path: str, data: bytes, modules: set[str]) -> list[Finding]:
                     "dynamic-or-file-access",
                     path,
                     "Dynamic execution or direct access requires review",
+                    node.lineno,
+                )
+            )
+        if (
+            isinstance(node, ast.Name)
+            and pure
+            and (node.id in UNSAFE_BUILTINS or node.id.startswith("__"))
+        ):
+            results.append(
+                finding(
+                    "unverified-builtin-reference",
+                    path,
+                    "Builtin and runtime namespace references must use the offline allowlist",
                     node.lineno,
                 )
             )
@@ -593,6 +611,9 @@ def evaluate(
         "profile": "offline-python-stdlib",
         "commit": commit,
         "tree": tree,
+        "validation_sha256": hashlib.sha256(row["receipt"].encode()).hexdigest()
+        if isinstance(receipt, dict)
+        else None,
         "threat_model": {
             "assets": ["candidate source", "validation evidence", "release identity"],
             "boundaries": [
@@ -612,6 +633,15 @@ def evaluate(
                 "hosted secret stores",
             ],
             "decision": "Unsupported capabilities block release instead of lowering the policy.",
+            "observed_capability_requirements": sorted(
+                {
+                    item["rule"]
+                    for item in findings
+                    if item["rule"] in PROFILE_IMPORTS.values()
+                    or item["rule"]
+                    in {"unverified-dependency-build", "unsupported-executable-profile"}
+                }
+            ),
         },
         "findings": findings,
         "advisories": advisory_results,

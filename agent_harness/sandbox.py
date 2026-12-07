@@ -97,7 +97,9 @@ def stop(token: str) -> None:
             raise Denied("could not confirm sandbox termination")
 
 
-def start(token: str, snapshot: Path, permit: Path) -> None:
+def start(token: str, snapshot: Path, permit: Path, *, dependency: bool = False) -> None:
+    from .dependency import ENTRY
+
     # systemd installs cgroup controls before exec. The program sees no D-Bus
     # socket, host home, Git metadata, inherited environment or network.
     cpus = " ".join(map(str, sorted(os.sched_getaffinity(0))[:4]))
@@ -195,7 +197,7 @@ def start(token: str, snapshot: Path, permit: Path) -> None:
         "/usr/bin/python3",
         "-I",
         "-B",
-        "/workspace/validate.py",
+        f"/workspace/{ENTRY if dependency else 'validate.py'}",
     )
 
 

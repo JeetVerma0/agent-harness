@@ -2,6 +2,14 @@
 
 A local-first engineering runtime for one developer working across independent repositories. It provides durable workflows, sandboxed Git changes, revision-scoped retrieval, approved Codex and Ollama tasks, encrypted backups, and signed release checks for supported applications.
 
+```bash
+git clone https://github.com/JeetVerma0/agent-harness.git
+cd agent-harness
+python3 -m agent_harness doctor
+```
+
+Verify that `openat2` and `unix_socket` are available. For write-capable work, also check `command -v git bwrap systemd-run` and `systemctl --user show-environment >/dev/null`. The validation worker independently checks the effective kernel limits before executing repository code. Authenticate Codex with its official CLI, and authenticate GitHub with `gh auth login` only if using GitHub publication. Start Ollama separately for local requests. The offline example below needs no provider.
+
 ## Run the offline slice
 
 Use Linux x86-64 or arm64 with Python 3.11 or later, SQLite WAL support and kernel support for `openat2`. From the repository root, run the module directly. Its runtime uses the Python standard library and the Linux system interface.
@@ -79,9 +87,17 @@ Use `index-refresh BRANCH` to capture tracked supported files from the current c
 
 ### Start from a natural-language request
 
-Use an existing committed repository with a tracked `validate.py` and start a coordinator configured for Codex as described above. Refresh the index of the checked-out base. Run `engineering-propose plan main 'Describe the change and name the relevant source symbol'`. This prepares a bounded request with retrieved excerpts. Inspect its packet and digest before calling `model-approve plan VERSION DIGEST` and `model-run plan NEW_VERSION`.
+Register an existing repository with a committed `validate.py`, or use `init-project /absolute/new/path` in place of `register` to establish a new Git repository and a trusted Python validation entry point. Start the coordinator with the verified Codex binary and official sign-in file. All commands below use the project CLI prefix.
 
-Review the returned summary and exact edits. Use `model-accept plan VERSION RESULT_DIGEST` and then `engineering-draft work plan`. The compiler resolves the original blobs and creates patch, testing, review and security nodes. It rejects unsupported output, changed snapshots and edits outside the reviewed packet. It supports small replacements to existing indexed files. The owner supplies neither patch files nor a DAG manifest in this flow. Review the drafted workflow, approve its digest, run it, and follow the integration commands below. A failed validation blocks the commit.
+1. Run `engineering-propose plan main 'Set the timeout in settings.py to 15 seconds' --paths settings.py`. Inspect the packet and digest before `model-approve plan VERSION DIGEST` and `model-run plan NEW_VERSION`.
+2. Review the returned summary and exact edits. Use `model-accept plan VERSION RESULT_DIGEST` and `engineering-draft work plan`. Review the generated DAG, then run `workflow-approve work VERSION DIGEST` and `workflow-run work NEW_VERSION`.
+3. Create an unchecked destination branch from the approved base and use the integration commands below. The combined validation receipt and owner approval authorize advancing that exact destination ref. For a follow-up, check out the new branch and submit a new request against it.
+
+Mode is chosen per request. Auto uses signal from the goal and scoped files. Fast allows one edit, Standard allows related edits, and Full can add files explicitly named with `--paths`. Override with `--execution fast|standard|full`. For a new project, try `--execution full --indexing skip --paths app.py,tests/test_app.py`. The starter validation entry compiles Python and discovers tests in `tests/`. Review the test assertions before approval. Multi-file generated plans defer execution tests to the combined integration tree, where interdependent changes can be tested together. The current contract supports up to six source or documentation edits per plan and bounded text replacements. It does not install dependencies or build arbitrary application stacks.
+
+Use `--selection review` to see the shortlist and routing reason before authorizing the proposal. Reissue an unapproved proposal with a new ID and `--agents backend,documentation` to adjust the scope. `--selection manual` requires explicit edit roles. Security, review and testing obligations apply in every mode. `--indexing full` refreshes the persistent graph. `--indexing skip` reads only bounded committed source excerpts and leaves the persistent index alone. Auto skips for Fast and reuses existing graphs for broader requests where applicable. Name target paths when retrieval is ambiguous.
+
+Routing itself normally consumes no tokens. For ambiguous requests, configure `role-configure orchestrator ollama 5000`, submit `engineering-triage ID 'the exact same goal'`, and approve and run that local model request. Pass `--triage ID` to a same-goal automatic proposal to use that advice. It can raise Fast to Standard. An owner can request one same-goal Fast-to-Standard escalation with `--execution standard --escalate ORIGINAL`. Its cumulative ceiling includes prior charges. Use `--task-tokens` and `--workflow-tokens` to lower the applicable role ceiling. Failed transport with unknown usage retains its reservation. Deterministic nodes and idle roles consume no inference tokens.
 
 ### Configure roles and memory
 
@@ -137,13 +153,19 @@ Start the coordinator with `serve --github OWNER/REPO` to authorize that GitHub 
 
 After an ambiguous response use `remote-reconcile ID`. The broker adopts a matching draft and avoids a second create request when an earlier request may have succeeded. It checks the destination's identity and visibility, scans outgoing history, and never overwrites an existing checkpoint ref. It leaves merging to GitHub's review and protection rules.
 
+## Remediate a locked Python dependency
+
+The supported repair path accepts one already-pinned dependency in root `requirements.lock` and an owner-supplied `py3-none-any` wheel. Put the wheel in the project state's owner-private `wheel-inbox` directory. Obtain the expected SHA-256 from an independent trusted source. Use `change-remediate ID BRANCH WHEEL_FILENAME SHA256 --query-osv` to prepare the exact lock change. This authorizes sending the package name and both versions to OSV when validation runs.
+
+Review `change-diff ID` and run `change-validate ID`. The coordinator checks the hash again, compares available advisories under hybrid TLS, and tests the exact wheel and the base-owned validator together in the existing offline sandbox. Review the receipt and use `change-approve` and `change-commit` as for any other local change. Stale receipts require validation again. The commit stays on a private task ref. The wheel profile permits one pure offline module or package without transitive requirements, native code, data files or installation hooks. Dependency-backed release signing remains blocked until deployment evidence is supported.
+
 ## Export and restore a project
 
 Run `crypto-keygen FRESH_KEY_DIRECTORY` to generate a private ML-KEM-768 recipient key and an ML-DSA-65 issuer in an owner-private directory. Pin the reported certificate fingerprint through a trusted channel. Use `backup-create OUTPUT.cms RECIPIENT.pem` with the project coordinator running. The default CMS suite wraps the backup key with ML-KEM-768 and protects the contents using AES-256-GCM. Use a trusted OpenSSL 3.6 or newer for this profile. Set `AGENT_HARNESS_OPENSSL` to an absolute executable path if the system default is older. Keep the archive and keys outside tracked source.
 
 On the destination host, use `python3 -m agent_harness --state PATH --project NAME backup-restore INPUT.cms PRIVATE_KEY FRESH_SOURCE_PATH`. The state project and source paths must be new. The restore authenticates the archive before reading its members and verifies their digests before reconstructing state. Use archives from a trusted source. Recipient encryption authenticates content integrity but does not identify the sender.
 
-The archive excludes untracked files, dirty source overlays, repository indexes, credentials and Codex rollout files. Explicitly approved task packets and change artifacts are included. Rebuild the index and renew mutation approvals after restoring. To rotate the recipient key, restore into a fresh profile, export against the new certificate, and verify a second restore before retiring the old key. Store recovery material separately. An existing archive still needs the key for its original certificate.
+The archive excludes untracked files, dirty source overlays, repository indexes, credentials and Codex rollout files. The raw role-memory table and wheel inbox are excluded. Recorded task packets, including any owner-selected note copied into them, and change artifacts can be included. Rebuild the index and renew mutation approvals after restoring. To rotate the recipient key, restore into a fresh profile, export against the new certificate, and verify a second restore before retiring the old key. Store recovery material separately. An existing archive still needs the key for its original certificate.
 
 
 ## Local dashboard and release policy

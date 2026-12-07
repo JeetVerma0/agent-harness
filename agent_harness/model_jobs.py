@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TypedDict, cast
 
 from .codex_provider import MODEL, TURN_BUDGET, CloudResult, CodexConfig, ProviderStopped, codex
-from .ollama_provider import CHAT, EMBED, local_summary
+from .ollama_provider import CHAT, EMBED, local_route, local_summary
 from .sensitive import SECRET
 from .store import APPROVAL_SECONDS
 from .workspace import Denied, exclusive, private_directory
@@ -108,6 +108,7 @@ class ModelJobs:
             "route": job.route,
             "role": role.role if role else None,
             "token_budget": role.tokens if role else None,
+            "routing": json.loads(role.scope) if role and role.scope else None,
             "packet": job.packet,
             "digest": job.digest,
             "result": result,
@@ -260,9 +261,15 @@ class ModelJobs:
                         usage["output"],
                     )
             else:
-                local = await asyncio.to_thread(local_summary, job.packet)
-                used_input, used_output = local["input"], local["output"]
-                model_result = local
+                role = self.role(job.id)
+                if role and role.role == "orchestrator" and role.scope:
+                    advice = await asyncio.to_thread(local_route, job.packet)
+                    used_input, used_output = advice["input"], advice["output"]
+                    model_result = advice
+                else:
+                    local = await asyncio.to_thread(local_summary, job.packet)
+                    used_input, used_output = local["input"], local["output"]
+                    model_result = local
             scan(json.dumps(model_result))
             if (
                 used_input is not None
@@ -271,6 +278,12 @@ class ModelJobs:
             ):
                 raise Denied("provider exceeded the reserved token budget")
         except ProviderStopped as reason:
+            if reason.usage is not None:
+                used_input, cached, used_output = (
+                    reason.usage["input"],
+                    reason.usage["cached"],
+                    reason.usage["output"],
+                )
             error = str(reason)
         except Denied as reason:
             error = str(reason)
@@ -334,6 +347,9 @@ class ModelJobs:
                         (turn, job.id, number),
                     )
 
+            role = self.role(job.id)
+            if role is not None and role.scope:
+                return await app.plan(identifier, job.packet, turn_started, stop, engineering=True)
             return await app.plan(identifier, job.packet, turn_started, stop)
 
     def accept(self, key: str, version: int, digest: str) -> Job:

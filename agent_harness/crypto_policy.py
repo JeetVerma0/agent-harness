@@ -99,7 +99,9 @@ def suite_from_description(description: bytes, *, allow_rsa: bool) -> str:
     if not marker:
         raise Denied("backup envelope metadata is missing")
     header = content.split(b"encryptedContent:", 1)[0]
-    if f"({AES_256_GCM})".encode() not in header:
+    if re.findall(rb"^[ \t]*algorithm:[^\r\n]*\(([\d.]+)\)[ \t]*\r?$", header, re.MULTILINE) != [
+        AES_256_GCM.encode()
+    ]:
         raise Denied("backup requires AES-256-GCM")
     kinds = re.findall(rb"^ {6}d\.([a-z]+):", recipients, flags=re.MULTILINE)
     if kinds == [b"ori"] and f"({ML_KEM_768})".encode() in recipients:

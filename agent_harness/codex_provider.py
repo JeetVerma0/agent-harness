@@ -52,6 +52,10 @@ CONFIG: dict[str, str | bool] = {
 class ProviderStopped(Denied):
     """A provider result cannot be accepted under the current policy."""
 
+    def __init__(self, message: str, usage: Usage | None = None) -> None:
+        super().__init__(message)
+        self.usage = usage
+
 
 class Plan(TypedDict):
     summary: str
@@ -69,7 +73,8 @@ class CloudResult(TypedDict):
     usage: Usage | None
 
 
-def parse_plan(text: str) -> Plan:
+def parse_plan(text: str, *, engineering: bool = False) -> Plan:
+    step_limit = 4096 if engineering else 240
     try:
         raw = json.loads(text)
     except ValueError as error:
@@ -82,7 +87,7 @@ def parse_plan(text: str) -> Plan:
         or not 1 <= len(summary.strip()) <= 240
         or not isinstance(steps, list)
         or not 1 <= len(steps) <= 6
-        or not all(isinstance(step, str) and 1 <= len(step.strip()) <= 240 for step in steps)
+        or not all(isinstance(step, str) and 1 <= len(step.strip()) <= step_limit for step in steps)
     ):
         raise ProviderStopped("provider plan exceeds the output contract")
     return {"summary": summary, "steps": cast(list[str], steps)}
@@ -298,6 +303,8 @@ class AppServer:
         packet: str,
         checkpoint: Callable[[str], None],
         cancel: asyncio.Event,
+        *,
+        engineering: bool = False,
     ) -> CloudResult:
         result = await self.call(
             "turn/start",
@@ -333,7 +340,7 @@ class AppServer:
                     raise ProviderStopped(failure or error_class(final.get("error")))
                 if cancel.is_set():
                     raise ProviderStopped("provider turn interrupted")
-                return {"plan": parse_plan(text), "usage": usage}
+                return {"plan": parse_plan(text, engineering=engineering), "usage": usage}
             if params.get("turnId") != turn:
                 continue
             if method in {"item/started", "item/completed"}:
@@ -346,13 +353,15 @@ class AppServer:
                     raise ProviderStopped("provider attempted an unapproved tool")
                 if method == "item/completed" and item.get("type") == "agentMessage":
                     value = item.get("text")
-                    if not isinstance(value, str) or len(value.encode()) > 4096:
+                    if not isinstance(value, str) or len(value.encode()) > (
+                        16_384 if engineering else 4096
+                    ):
                         raise ProviderStopped("provider output exceeded the packet bound")
                     text = value
             elif method == "thread/tokenUsage/updated":
                 usage = token_usage(params.get("tokenUsage"))
                 if usage and usage["input"] + usage["output"] > TURN_BUDGET:
-                    raise ProviderStopped("provider exceeded the per-turn token budget")
+                    raise ProviderStopped("provider exceeded the per-turn token budget", usage)
             elif method == "error":
                 failure = error_class(params.get("error"))
 

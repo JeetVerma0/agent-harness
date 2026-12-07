@@ -193,10 +193,12 @@ class Broker:
             raise Denied("candidate patches overlap")
         for path, expected, replacement in replacements:
             change_path(path)
-            if originals.get(path) != expected:
+            if originals.get(path, "0" * len(base)) != expected:
                 raise Denied("expected blob does not match the base")
-            self.worktree.joinpath(path).write_text(replacement, encoding="utf-8", newline="")
-        git("-C", str(self.worktree), "add", "--", *paths)
+            target = self.worktree.joinpath(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(replacement, encoding="utf-8", newline="")
+        git("-C", str(self.worktree), "--literal-pathspecs", "add", "--", *paths)
         tree = git("-C", str(self.worktree), "write-tree").decode().strip()
         changed = self.command(
             "diff-tree", "-r", "-z", "--no-commit-id", "--name-only", f"{base}^{{tree}}", tree

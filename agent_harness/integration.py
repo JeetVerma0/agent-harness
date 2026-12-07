@@ -70,10 +70,13 @@ class Integration:
                 continue
             roles = {n["role"] for n in manifest["nodes"] if n["input"].get("target") == node["id"]}
             change = self.changes.get(self.workflows.change_id(workflow, node["id"]))
+            admissible = {"validated", "approved", "committed"}
+            if manifest.get("combined_validation"):
+                admissible.add("prepared")
             if (
                 not {"testing", "review", "security"} <= roles
                 or change.base != base
-                or change.status not in {"validated", "approved", "committed"}
+                or change.status not in admissible
             ):
                 raise Denied("candidate is missing matching test, review or security evidence")
             replacements.append((change.path, change.expected, change.replacement))

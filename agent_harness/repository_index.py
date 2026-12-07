@@ -149,6 +149,13 @@ def parse(path: str, text: str) -> tuple[list[Chunk], set[str]]:
     return chunks, modules
 
 
+EXCLUDED_COMPONENTS = frozenset({"node_modules", "build", "dist", "vendor", "__pycache__"})
+
+
+def generated_path(path: str) -> bool:
+    return any(part.startswith(".") or part in EXCLUDED_COMPONENTS for part in Path(path).parts)
+
+
 def source_snapshot(root_fd: int, branch: str) -> tuple[str, list[tuple[str, str]]]:
     root = Path(f"/proc/{os.getpid()}/fd/{root_fd}")
     revision = source_head(root, branch)
@@ -166,6 +173,8 @@ def source_snapshot(root_fd: int, branch: str) -> tuple[str, list[tuple[str, str
             continue
         try:
             path = encoded.decode("utf-8")
+            if generated_path(path):
+                continue
             data = read_file(root_fd, path, MAX_FILE)
             if SECRET.search(data) or b"\0" in data:
                 continue
@@ -292,7 +301,13 @@ class RepositoryIndex:
         return [row[0] for row in rows]
 
     def packet(
-        self, query: str, mode: Mode, budget: int, semantic: tuple[str, list[float]] | None = None
+        self,
+        query: str,
+        mode: Mode,
+        budget: int,
+        semantic: tuple[str, list[float]] | None = None,
+        *,
+        paths: set[str] | None = None,
     ) -> ContextPacket:
         if not 128 <= budget <= 12_288:
             raise Denied("invalid retrieval byte budget")
@@ -331,6 +346,8 @@ class RepositoryIndex:
         used = 0
         for key in dict.fromkeys(ids):
             row = self.db.execute("SELECT * FROM repo_chunk WHERE id=?", (key,)).fetchone()
+            if paths is not None and row["path"] not in paths:
+                continue
             if row["digest"] in seen:
                 continue
             section = f"{row['path']}:{row['start']}-{row['end']}\n{row['text']}\n"

@@ -14,17 +14,47 @@
     <label>Project <select id="projects" disabled></select></label>
     <button id="refresh" disabled>Refresh</button>
   </nav>
-  <section><h2>Workflows and approvals</h2><div id="workflows"></div><pre id="detail"></pre></section>
+  <section>
+    <h2>Prepare a reviewed request</h2>
+    <form id="engineering">
+      <label>Request ID <input name="id" required maxlength="48"></label>
+      <label>Base branch <input name="branch" value="main" required></label>
+      <label>Goal <input name="goal" required maxlength="512"></label>
+      <label>Mode <select name="execution"><option>auto</option><option>fast</option><option>standard</option><option>full</option></select></label>
+      <label>Agent selection <select name="selection"><option>automatic</option><option>review</option><option>manual</option></select></label>
+      <label>Review or manual edit roles <input name="agents" placeholder="backend,documentation"></label>
+      <label>Indexing <select name="indexing"><option>auto</option><option>full</option><option>skip</option></select></label>
+      <label>Target paths <input name="paths" placeholder="app.py,tests/test_app.py"></label>
+      <button>Prepare packet</button>
+    </form>
+    <pre id="packet"></pre>
+  </section>
+  <section>
+    <h2>Workflows and approvals</h2><div id="workflows"></div>
+    <ul id="workflow-dependencies" aria-label="Selected workflow dependencies"></ul>
+    <pre id="detail"></pre>
+  </section>
   <section><h2>Recent activity</h2><ul id="activity"></ul></section>
   <section>
     <h2>Repository graph</h2>
+    <p id="index-status"></p>
     <canvas id="graph-view" width="920" height="130" aria-label="Dependency graph preview"></canvas>
     <ul id="graph" aria-label="Dependency edges"></ul><button id="more" disabled>Next edges</button>
   </section>
   <section><h2>Git history</h2><ul id="git"></ul></section>
   <section><h2>Model usage</h2><p id="usage"></p><ul id="by-role"></ul></section>
+  <section><h2>Validation resources</h2><p id="resources"></p></section>
   <section><h2>Release findings</h2><ul id="security"></ul></section>
-  <section><h2>Role configuration</h2><ul id="roles"></ul></section>
+  <section>
+    <h2>Role configuration</h2>
+    <form id="provider">
+      <label>Scope <select id="model-role" name="role"><option>project</option></select></label>
+      <label>Provider <select name="route"><option>codex</option><option>ollama</option></select></label>
+      <label>Request token budget <input name="tokens" type="number" value="12000" min="5000" max="24000" required></label>
+      <button>Save settings</button>
+    </form>
+    <ul id="roles"></ul>
+  </section>
 </main>
 </body>
 </html>

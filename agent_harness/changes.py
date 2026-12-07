@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TypedDict
 from uuid import uuid4
 
-from . import sandbox
+from . import dependency, sandbox
 from .git_change import OID, Broker, change_path, preparation_slot, source_head
 from .sensitive import SECRET
 from .store import APPROVAL_SECONDS
@@ -132,11 +132,20 @@ class LocalChanges:
         return Broker(self.directory / f"work-{change.workspace}")
 
     def prepare_intent(
-        self, key: str, branch: str, path: str, expected: str, replacement: str
+        self,
+        key: str,
+        branch: str,
+        path: str,
+        expected: str,
+        replacement: str,
+        *,
+        fix: dependency.Fix | None = None,
     ) -> Change:
         change_path(path)
         if path == "validate.py":
             raise Denied("the validation entry point belongs to the approved base")
+        if (path == dependency.LOCKFILE) != (fix is not None):
+            raise Denied("use the scoped dependency repair operation for the release lock")
         data = replacement.encode("utf-8")
         if not OID.fullmatch(expected) or len(data) > 4096 or b"\0" in data or SECRET.search(data):
             raise Denied("invalid expected blob or replacement payload")
@@ -151,7 +160,14 @@ class LocalChanges:
                     (key, branch, base, path, expected, replacement),
                 )
                 self.event(key, 1, "preparing")
+                if fix is not None:
+                    self.db.execute(
+                        "INSERT INTO dependency_fix VALUES (?,?,?,?,?,?)",
+                        (key, fix.wheel, fix.sha256, fix.previous, fix.name, fix.version),
+                    )
         change = self.get(key)
+        if fix != self.dependency_fix(key):
+            raise Denied("operation key already binds a different dependency artifact")
         if (change.branch, change.path, change.expected, change.replacement) != (
             branch,
             path,
@@ -174,12 +190,19 @@ class LocalChanges:
         return ("empty" if tree == base_tree else "prepared"), tree
 
     async def prepare(
-        self, key: str, branch: str, path: str, expected: str, replacement: str
+        self,
+        key: str,
+        branch: str,
+        path: str,
+        expected: str,
+        replacement: str,
+        *,
+        fix: dependency.Fix | None = None,
     ) -> Change:
         if key in self.preparing:
             raise Denied("the change is already being prepared")
         with preparation_slot():
-            change = self.prepare_intent(key, branch, path, expected, replacement)
+            change = self.prepare_intent(key, branch, path, expected, replacement, fix=fix)
             if change.status != "preparing":
                 return change
             self.preparing.add(key)
@@ -195,24 +218,69 @@ class LocalChanges:
             finally:
                 self.preparing.discard(key)
 
+    def dependency_fix(self, key: str) -> dependency.Fix | None:
+        row = self.db.execute(
+            "SELECT wheel,sha256,previous,name,version FROM dependency_fix WHERE change_id=?",
+            (key,),
+        ).fetchone()
+        return dependency.Fix(*row) if row is not None else None
+
+    def check_dependency_receipt(self, change: Change) -> None:
+        if change.path != dependency.LOCKFILE:
+            return
+        fix = self.dependency_fix(change.id)
+        receipt = json.loads(change.receipt or "{}")
+        observed = receipt.get("dependency_observed", 0)
+        if (
+            fix is None
+            or receipt.get("dependency_sha256") != fix.sha256
+            or receipt.get("dependency_tree") != change.tree
+            or type(observed) is not int
+            or not 0 <= int(time.time()) - observed < APPROVAL_SECONDS
+        ):
+            raise Denied("dependency repair requires fresh verified evidence; validate again")
+
     async def validate(self, key: str) -> Change:
         change = self.get(key)
-        if change.status not in {"prepared", "validation_failed"} or change.tree is None:
+        fix = self.dependency_fix(key)
+        allowed = {"prepared", "validation_failed"}
+        if fix is not None:
+            allowed.update(("approved", "validated"))
+        if change.status not in allowed or change.tree is None:
             raise Denied("a prepared tree is required")
+        if change.path == dependency.LOCKFILE and fix is None:
+            raise Denied("dependency lock has no approved hash verification scope")
         self.current_base(change)
         token = uuid4().hex
         change = self.transition(change, "validating", validation=token, receipt=None, error=None)
         destination = self.broker(change).directory / f"validation-{token}"
         permit = self.validation_permit(change, token)
-        receipt = None
+        receipt: dict[str, object] | None = None
         failure = None
         try:
+            verified = (
+                await asyncio.to_thread(dependency.verify, self.directory, fix) if fix else None
+            )
+            if self.get(key).version != change.version:
+                return self.get(key)
+            self.current_base(change)
             self.broker(change).snapshot(change.tree or "", destination)
+            if verified is not None:
+                dependency.stage(destination, *verified)
             permit.touch(mode=0o600, exist_ok=False)
-            sandbox.start(token, destination, permit)
-            receipt = await sandbox.wait(token)
+            if verified is not None:
+                sandbox.start(token, destination, permit, dependency=True)
+            else:
+                sandbox.start(token, destination, permit)
+            receipt = dict(await sandbox.wait(token))
             if not receipt["passed"]:
                 failure = "sandboxed validation failed"
+            elif fix is not None:
+                receipt.update(
+                    dependency_sha256=fix.sha256,
+                    dependency_tree=change.tree,
+                    dependency_observed=int(time.time()),
+                )
         except (Denied, OSError, TimeoutError, UnicodeError) as error:
             failure = str(error) if isinstance(error, Denied) else "validation could not complete"
         finally:
@@ -258,6 +326,7 @@ class LocalChanges:
         ):
             raise Denied("stale version or tree without passing validation")
         self.current_base(change)
+        self.check_dependency_receipt(change)
         return self.transition(
             change,
             "approved",
@@ -309,6 +378,7 @@ class LocalChanges:
         ) or SECRET.search(message.encode()):
             raise Denied("commit message must be a safe Conventional Commit subject")
         self.current_base(change)
+        self.check_dependency_receipt(change)
         broker = self.broker(change)
         broker.entries(change.tree, scan=True)
         oid = broker.commit_object(
@@ -321,6 +391,7 @@ class LocalChanges:
             raise Denied("missing durable commit intent")
         broker = self.broker(change)
         if broker.original_ref != change.commit_oid:
+            self.check_dependency_receipt(change)
             if (
                 change.approval_policy != POLICY
                 or source_head(self.source, change.branch) != change.base
