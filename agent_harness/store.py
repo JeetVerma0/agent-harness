@@ -137,6 +137,29 @@ CREATE TABLE integration_event (
 """
 
 
+REMOTE_SCHEMA = """
+CREATE TABLE remote_effect(
+    id TEXT PRIMARY KEY, version INTEGER NOT NULL, status TEXT NOT NULL, digest TEXT NOT NULL,
+    repository TEXT NOT NULL, repo_id INTEGER NOT NULL, private INTEGER NOT NULL,
+    checkpoint TEXT NOT NULL, base TEXT NOT NULL, commit_oid TEXT NOT NULL,
+    integration TEXT NOT NULL REFERENCES integration(id), title TEXT NOT NULL, checks TEXT NOT NULL,
+    expires INTEGER, policy INTEGER, pull INTEGER, error TEXT
+);
+CREATE TABLE remote_event(
+    effect TEXT NOT NULL REFERENCES remote_effect(id), version INTEGER NOT NULL,
+    status TEXT NOT NULL, timestamp INTEGER NOT NULL, PRIMARY KEY(effect,version)
+);
+CREATE TABLE remote_ci(
+    effect TEXT PRIMARY KEY REFERENCES remote_effect(id), observed INTEGER NOT NULL, receipt TEXT NOT NULL
+);
+CREATE TABLE remote_issue(
+    repository INTEGER NOT NULL, number INTEGER NOT NULL, status TEXT NOT NULL,
+    title TEXT NOT NULL, observed INTEGER NOT NULL, PRIMARY KEY(repository,number)
+);
+PRAGMA user_version=5;
+"""
+
+
 class Task(TypedDict):
     id: str
     path: str
@@ -200,7 +223,14 @@ def open_db(directory: Path) -> sqlite3.Connection:
             except sqlite3.Error:
                 db.rollback()
                 raise
-        elif version != 4:
+            version = 4
+        if version == 4:
+            try:
+                db.executescript("BEGIN IMMEDIATE;\n" + REMOTE_SCHEMA + "\nCOMMIT;")
+            except sqlite3.Error:
+                db.rollback()
+                raise
+        elif version != 5:
             raise Denied("unsupported state schema version")
         return db
     except BaseException:

@@ -52,3 +52,11 @@ The first full-context generative benchmark call exceeded the local 60-second re
 All 240 paired trials completed. All four modes solved 60 of 60 deterministic setting-resolution tasks. Median input savings were 87.08% lexical, 78.95% graph and 77.34% hybrid against the allowlisted baseline. Hybrid counts include local query and amortized indexing costs. These results measure context selection and local tokenizer counts. They do not estimate Codex billing or generalized implementation accuracy. [Trial evidence](../benchmarks/evidence/phase4.json)
 
 The full regression run passed 23 tests in 226.841 seconds, including 240 Phase 1 SIGKILL trials. After the worker-slot change, 14 focused Git and workflow tests passed in 17.488 seconds. The additional rename, dynamic-import and untrusted-text test also passed. Ruff and strict mypy passed on the milestone. Phase 5 is next.
+
+## Phase 5
+
+Migration 5 adds durable GitHub intents, check receipts and issue snapshots. The protected private fixture passed approved checkpoint creation, live draft recovery without duplicate publication, issue synchronization and exact-head GitHub Actions checks. The protected base remained unchanged.
+
+The OpenSSL CMS AES-256-GCM fixture restored refs, state and the exact candidate into a fresh profile. Tampering was rejected. The final test also revoked pending mutation approvals and verified that the dirty index overlay was absent from the restored database bytes.
+
+The final suite passed 30 tests in 228.497 seconds, with Ruff lint and formatting, strict mypy and the Phase 1 crash matrix. Phase 6 is next.

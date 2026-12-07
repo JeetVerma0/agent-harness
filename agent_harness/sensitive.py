@@ -20,6 +20,7 @@ PRIVATE_NAMES = (
     "*.key",
     "*.p12",
     "*.pfx",
+    "*.cms",
     "id_rsa*",
     "id_ed25519*",
 )

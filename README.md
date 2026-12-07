@@ -112,6 +112,26 @@ A patch node supplies the path, expected Git blob ID and replacement. To integra
 Run these commands with the same project CLI prefix. Integration leaves the checked-out branch and files alone. An interrupted ref update is reconciled by comparing the recorded commit to the actual destination ref.
 
 
+## Publish an approved checkpoint
+
+Start the coordinator with `serve --github OWNER/REPO` to authorize that GitHub repository as the destination. Authenticate through `gh auth login`. The base branch must already be protected and match the validated integration parent.
+
+1. Use `remote-propose ID INTEGRATION_ID BASE TITLE CHECK_NAME [CHECK_NAME ...]` to select a validated local integration and required check names.
+2. Inspect the scope with `remote-show ID`, then approve the version and digest with `remote-approve ID VERSION DIGEST`.
+3. Use `remote-publish ID NEW_VERSION` to create the checkpoint branch and open a draft pull request.
+4. Use `remote-ci ID` to import fresh checks for its exact head. Use `remote-issue NUMBER` to sync issue status and title.
+
+After an ambiguous response use `remote-reconcile ID`. The broker adopts a matching draft and avoids a second create request when an earlier request may have succeeded. It checks the destination's identity and visibility, scans outgoing history, and never overwrites an existing checkpoint ref. It leaves merging to GitHub's review and protection rules.
+
+## Export and restore a project
+
+Provide an OpenSSL-compatible recipient certificate from a key pair you control. Keep its private key in a separate owner-private location. With the project coordinator running, use `backup-create OUTPUT.cms RECIPIENT_CERT.pem`. The CMS archive is encrypted with AES-256-GCM. It stores committed source refs, SQLite state and the Git objects needed to rebuild referenced local artifacts. Keep backups outside tracked source.
+
+On the destination host, use `python3 -m agent_harness --state PATH --project NAME backup-restore INPUT.cms PRIVATE_KEY FRESH_SOURCE_PATH`. The state project and source paths must be new. The restore authenticates the archive before reading its members and verifies their digests before reconstructing state. Use archives from a trusted source. Recipient encryption authenticates content integrity but does not identify the sender.
+
+The archive excludes untracked files, dirty source overlays, repository indexes, credentials and Codex rollout files. Explicitly approved task packets and change artifacts are included. Rebuild the index and renew mutation approvals after restoring. To rotate the recipient key, restore into a fresh profile, export against the new certificate, and verify a second restore before retiring the old key. Store recovery material separately. An existing archive still needs the key for its original certificate.
+
+
 ## Design
 
 Read the [requirements and provider evidence](docs/requirements.md), [runtime design](docs/architecture.md), [threat model](docs/threat-model.md) and [delivery gates](docs/roadmap.md). The [storage and scheduling decision](docs/adr/0001-local-execution.md) records migration triggers. [Engineering rules](AGENTS.md) apply to future work.

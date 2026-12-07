@@ -6,11 +6,13 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 
 from agent_harness.sensitive import SECRET, private_path
 
 OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
-NOREPLY = re.compile(rb"@users\.noreply\.github\.com> ")
+SAFE_IDENTITY = re.compile(rb"(?:@users\.noreply\.github\.com|<local@agent-harness\.invalid)> ")
+Reader = Callable[..., bytes]
 
 
 def git(*args: str) -> bytes:
@@ -20,15 +22,17 @@ def git(*args: str) -> bytes:
     )
 
 
-def check_object(kind: str, oid: str) -> bytes:
-    contents = git("cat-file", kind, oid)
+def check_object(kind: str, oid: str, read: Reader = git) -> bytes:
+    if int(read("cat-file", "-s", oid)) > 8 * 1024**2:
+        raise ValueError(f"Git object exceeds scan limit: {oid}")
+    contents = read("cat-file", kind, oid)
     if SECRET.search(contents):
         raise ValueError(f"credential pattern in {kind} {oid}")
     return contents
 
 
-def check_tree(tree: str, scanned: set[str]) -> None:
-    for item in git("ls-tree", "-rz", "--full-tree", tree).split(b"\0"):
+def check_tree(tree: str, scanned: set[str], read: Reader = git) -> None:
+    for item in read("ls-tree", "-rz", "--full-tree", tree).split(b"\0"):
         if not item:
             continue
         header, path = item.split(b"\t", 1)
@@ -36,28 +40,34 @@ def check_tree(tree: str, scanned: set[str]) -> None:
         if private_path(path):
             raise ValueError(f"private path in tree {tree}")
         if kind == "blob" and oid not in scanned:
-            check_object("blob", oid)
+            check_object("blob", oid, read)
             scanned.add(oid)
 
 
-def check_history(tips: list[str]) -> None:
+def check_history(tips: list[str], read: Reader = git, *, public: bool = True) -> None:
     if not tips:
         return
     if not all(OID.fullmatch(tip) for tip in tips):
         raise ValueError("invalid commit object ID")
-    if git("rev-parse", "--is-shallow-repository").strip() != b"false":
+    if read("rev-parse", "--is-shallow-repository").strip() != b"false":
         raise ValueError("complete history required for publication")
     scanned: set[str] = set()
     trees: set[str] = set()
-    for oid in git("rev-list", *tips).decode("ascii").splitlines():
-        contents = check_object("commit", oid)
+    revisions = read("rev-list", "--max-count=10001", *tips).decode("ascii").splitlines()
+    if len(revisions) > 10_000:
+        raise ValueError("history exceeds scan limit")
+    for oid in revisions:
+        contents = check_object("commit", oid, read)
         headers = contents.split(b"\n\n", 1)[0].splitlines()
         identities = [line for line in headers if line.startswith((b"author ", b"committer "))]
-        if len(identities) != 2 or any(not NOREPLY.search(identity) for identity in identities):
+        if public and (
+            len(identities) != 2
+            or any(not SAFE_IDENTITY.search(identity) for identity in identities)
+        ):
             raise ValueError(f"non-noreply identity in commit {oid}")
         tree = headers[0].removeprefix(b"tree ").decode("ascii")
         if tree not in trees:
-            check_tree(tree, scanned)
+            check_tree(tree, scanned, read)
             trees.add(tree)
 
 

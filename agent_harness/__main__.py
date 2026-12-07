@@ -16,8 +16,10 @@ from contextlib import closing
 from pathlib import Path
 from typing import TypeAlias, cast
 
+from .backup import create_backup, restore_backup
 from .changes import ChangeEvent, ChangeView, LocalChanges, view
 from .codex_provider import CodexConfig
+from .github_remote import GithubCLI, RemoteEffects
 from .integration import Integration
 from .model_jobs import JobEvent, ModelJobs
 from .ollama_provider import embed_texts, embedding_identity
@@ -248,6 +250,39 @@ async def dispatch_workflow(
             raise Denied("unknown workflow operation")
 
 
+def dispatch_remote(remote: RemoteEffects, message: dict[str, object]) -> object:
+    operation = message.get("op")
+    if operation == "remote-issue":
+        return remote.sync_issue(int(field(message, "number", int)))
+    identifier = str(field(message, "id", str))
+    match operation:
+        case "remote-propose":
+            checks = json.loads(str(field(message, "checks", str)))
+            if not isinstance(checks, list) or not all(isinstance(check, str) for check in checks):
+                raise Denied("invalid required check names")
+            return remote.propose(
+                identifier,
+                str(field(message, "integration_id", str)),
+                str(field(message, "branch", str)),
+                str(field(message, "title", str)),
+                checks,
+            )
+        case "remote-show":
+            return remote.view(identifier)
+        case "remote-approve":
+            return remote.approve(
+                identifier, int(field(message, "version", int)), str(field(message, "digest", str))
+            )
+        case "remote-publish":
+            return remote.publish(identifier, int(field(message, "version", int)))
+        case "remote-reconcile":
+            return remote.reconcile(identifier)
+        case "remote-ci":
+            return remote.sync_ci(identifier)
+        case _:
+            raise Denied("unknown remote operation")
+
+
 async def handle(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
@@ -256,6 +291,7 @@ async def handle(
     models: ModelJobs,
     workflow: Workflow,
     integration: Integration,
+    remote: RemoteEffects,
 ) -> None:
     response: dict[str, object]
     try:
@@ -272,6 +308,18 @@ async def handle(
                 response = {"result": await dispatch_index(workflow, store.root_fd, request)}
             elif isinstance(operation, str) and operation.startswith(("workflow-", "integrate-")):
                 response = {"result": await dispatch_workflow(workflow, integration, request)}
+            elif isinstance(operation, str) and operation.startswith("remote-"):
+                response = {"result": dispatch_remote(remote, request)}
+            elif operation == "backup-create":
+                response = {
+                    "result": create_backup(
+                        changes.db,
+                        changes.directory,
+                        changes.source,
+                        Path(str(field(request, "output", str))),
+                        Path(str(field(request, "recipient", str))),
+                    )
+                }
             else:
                 response = {"result": dispatch(store, request)}
         except Denied as error:
@@ -290,7 +338,9 @@ async def handle(
         writer.close()
 
 
-async def serve(directory: Path, provider_config: CodexConfig | None = None) -> None:
+async def serve(
+    directory: Path, provider_config: CodexConfig | None = None, github: GithubCLI | None = None
+) -> None:
     private_directory(directory)
     with exclusive(directory / "coordinator.lock"), closing(open_db(directory)) as db:
         project = registered_root(db)
@@ -312,7 +362,8 @@ async def serve(directory: Path, provider_config: CodexConfig | None = None) -> 
             workflow.recover()
             integration = Integration(db, changes, workflow)
             integration.recover()
-            await listen(directory, store, changes, models, workflow, integration)
+            remote = RemoteEffects(db, integration, github)
+            await listen(directory, store, changes, models, workflow, integration, remote)
         finally:
             os.close(root_fd)
 
@@ -324,6 +375,7 @@ async def listen(
     models: ModelJobs,
     workflow: Workflow,
     integration: Integration,
+    remote: RemoteEffects,
 ) -> None:
     socket_path = directory / "control.sock"
     socket_path.unlink(missing_ok=True)
@@ -334,7 +386,7 @@ async def listen(
     try:
         server = await asyncio.start_unix_server(
             lambda reader, writer: handle(
-                reader, writer, store, changes, models, workflow, integration
+                reader, writer, store, changes, models, workflow, integration, remote
             ),
             path=socket_path,
             limit=MAX_MESSAGE,
@@ -375,6 +427,7 @@ def parser() -> argparse.ArgumentParser:
     server = commands.add_parser("serve")
     server.add_argument("--codex-bin", type=Path)
     server.add_argument("--codex-auth-file", type=Path)
+    server.add_argument("--github")
     commands.add_parser("events").add_argument("--after", type=int, default=0)
     for name in ("submit", "show", "approve", "run", "cancel"):
         command = commands.add_parser(name)
@@ -440,6 +493,26 @@ def parser() -> argparse.ArgumentParser:
         if name in {"approve", "apply"}:
             command.add_argument("version", type=int)
             command.add_argument("digest" if name == "approve" else "message")
+    backup = commands.add_parser("backup-create")
+    backup.add_argument("output", type=Path)
+    backup.add_argument("recipient", type=Path)
+    restore = commands.add_parser("backup-restore")
+    restore.add_argument("archive", type=Path)
+    restore.add_argument("keyfile", type=Path)
+    restore.add_argument("destination", type=Path)
+    commands.add_parser("remote-issue").add_argument("number", type=int)
+    for name in ("propose", "show", "approve", "publish", "reconcile", "ci"):
+        command = commands.add_parser(f"remote-{name}")
+        command.add_argument("id")
+        if name == "propose":
+            command.add_argument("integration_id")
+            command.add_argument("branch")
+            command.add_argument("title")
+            command.add_argument("checks", nargs="+")
+        if name in {"approve", "publish"}:
+            command.add_argument("version", type=int)
+        if name == "approve":
+            command.add_argument("digest")
     return cli
 
 
@@ -481,6 +554,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         directory = project_directory(state, args.project)
         if len(os.fsencode(directory / "control.sock")) > 107:
             raise Denied("state path is too long for the Unix socket")
+        if args.command == "backup-restore":
+            print(
+                json.dumps(
+                    restore_backup(
+                        state, args.project, args.archive, args.keyfile, args.destination
+                    )
+                )
+            )
+            return 0
         private_directory(state, create=args.command == "register")
         if args.command == "register":
             register(state, args.project, args.root)
@@ -492,7 +574,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if args.codex_bin is not None
                 else None
             )
-            asyncio.run(serve(directory, provider))
+            github = GithubCLI(args.github) if args.github else None
+            asyncio.run(serve(directory, provider, github))
         else:
             payload: dict[str, str | int] = {"op": args.command}
             for key in (
@@ -510,6 +593,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "query",
                 "budget",
                 "workflow",
+                "title",
+                "number",
+                "integration_id",
             ):
                 if hasattr(args, key):
                     payload[key] = getattr(args, key)
@@ -525,6 +611,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if len(data) > 2048:
                     raise Denied("model packet exceeds 2048 bytes")
                 payload["packet"] = data.decode("utf-8")
+            if args.command == "remote-propose":
+                payload["checks"] = json.dumps(args.checks)
+            if args.command == "backup-create":
+                payload["output"] = str(args.output.absolute())
+                payload["recipient"] = str(args.recipient.absolute())
             if args.command == "workflow-submit":
                 with args.manifest_file.open("rb") as stream:
                     data = stream.read(12_289)
