@@ -73,3 +73,9 @@ Use standard Python types and explicit validation at versioned boundaries. The a
 The loopback dashboard delegates approved workflow actions to the same coordinator contract as the CLI. Pagination keeps graph responses bounded, and the overview reads only summary usage and state. Backup key custody and remote publication are handled through explicit local commands.
 
 The release assessor separately checks the integrated commit and its protected validation evidence. An unsupported build or security capability blocks readiness. For the supported offline Python profile the coordinator signs the canonical report containing the exact tree, SBOM and findings. External GitHub checkpoint publishing remains a draft-review workflow. [Security policy](security-policy.md) · [Engineering audit](stage1-audit.md)
+
+## Reviewed model edits
+
+Phase 7 extends the existing model receipt with a role and a token budget. Project defaults and role overrides select the existing Codex or Ollama route. Named, owner-managed memory lives in the same project database under a role key. Selecting a memory entry is explicit and the selected text is part of the reviewed model packet.
+
+Engineering proposals bind the source branch, index revision, overlay and retrieved paths to the model request. The model returns exact old/new text fragments. Once the result is accepted, a deterministic compiler resolves the approved base blobs and creates the existing task contracts. The compiler cannot grant additional file access, modify the base validator, run a workflow or apply a commit. Those actions remain under their existing approval and validation transitions.

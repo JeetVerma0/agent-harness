@@ -16,6 +16,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import TypeAlias, cast
 
+from . import engineering
 from .backup import create_backup, restore_backup, revoke_recipient
 from .changes import ChangeEvent, ChangeView, LocalChanges, view
 from .codex_provider import CodexConfig
@@ -134,6 +135,14 @@ async def dispatch_model(
         case "model-submit":
             job = jobs.submit(
                 key, str(field(request, "route", str)), str(field(request, "packet", str))
+            )
+        case "model-role-submit":
+            job = engineering.submit_role(
+                jobs,
+                key,
+                str(field(request, "role", str)),
+                str(field(request, "packet", str)),
+                str(request.get("memory", "")),
             )
         case "model-show":
             job = jobs.job(key)
@@ -313,6 +322,32 @@ def dashboard_data(changes: LocalChanges, message: dict[str, object]) -> dict[st
         "COALESCE(SUM(CASE WHEN input IS NULL OR output IS NULL THEN 1 ELSE 0 END),0) AS unknown "
         "FROM model_attempt"
     ).fetchone()
+    by_role = db.execute(
+        "SELECT COALESCE(r.role,'unassigned') AS role, j.route, COUNT(*) AS attempts, "
+        "SUM(a.charged) AS charged, COALESCE(SUM(a.input),0) AS input, "
+        "COALESCE(SUM(a.cached),0) AS cached, COALESCE(SUM(a.output),0) AS output, "
+        "SUM(a.input IS NULL OR a.output IS NULL) AS unknown FROM model_attempt a "
+        "JOIN model_job j ON a.job=j.id LEFT JOIN role_request r ON a.job=r.job "
+        "GROUP BY COALESCE(r.role,'unassigned'),j.route ORDER BY 1,2"
+    ).fetchall()
+    activity = db.execute(
+        "SELECT workflow AS job,node,status,timestamp FROM workflow_event UNION ALL "
+        "SELECT job,NULL,status,timestamp FROM model_event ORDER BY timestamp DESC LIMIT 25"
+    ).fetchall()
+    security = []
+    for report in db.execute(
+        "SELECT integration,commit_oid,report FROM release_report ORDER BY rowid DESC LIMIT 5"
+    ):
+        result = json.loads(report["report"])
+        security.append(
+            {
+                "integration": report["integration"],
+                "commit": report["commit_oid"],
+                "ready_at_assessment": result["release_ready"],
+                "count": len(result["findings"]),
+                "rules": sorted({item["rule"] for item in result["findings"]})[:20],
+            }
+        )
     history = []
     try:
         raw = git("-C", str(changes.source), "log", "-20", "--format=%H%x00%s", "--")
@@ -329,7 +364,14 @@ def dashboard_data(changes: LocalChanges, message: dict[str, object]) -> dict[st
                     else subject.decode("utf-8", "replace")[:240],
                 }
             )
-    return {"workflows": [dict(row) for row in rows], "usage": dict(usage), "history": history}
+    return {
+        "workflows": [dict(row) for row in rows],
+        "usage": dict(usage),
+        "history": history,
+        "by_role": [dict(row) for row in by_role],
+        "activity": [dict(row) for row in activity],
+        "security": security,
+    }
 
 
 async def handle(
@@ -353,6 +395,45 @@ async def handle(
                 response = {"result": await dispatch_change(changes, request)}
             elif isinstance(operation, str) and operation.startswith("model-"):
                 response = {"result": await dispatch_model(models, request)}
+            elif operation == "role-configure":
+                response = {
+                    "result": engineering.configure(
+                        models,
+                        str(field(request, "role", str)),
+                        str(field(request, "route", str)),
+                        int(field(request, "tokens", int)),
+                    )
+                }
+            elif operation in {"role-memory-show", "role-memory-set"}:
+                response = {
+                    "result": engineering.memory(
+                        models,
+                        str(field(request, "role", str)),
+                        str(field(request, "id", str)),
+                        str(field(request, "text", str))
+                        if operation == "role-memory-set"
+                        else None,
+                    )
+                }
+            elif operation == "engineering-propose":
+                job = engineering.propose(
+                    models,
+                    workflow,
+                    str(field(request, "id", str)),
+                    str(field(request, "branch", str)),
+                    str(field(request, "goal", str)),
+                    str(request.get("memory", "")),
+                )
+                response = {"result": models.view(job)}
+            elif operation == "engineering-draft":
+                response = {
+                    "result": engineering.compile_plan(
+                        models,
+                        workflow,
+                        str(field(request, "id", str)),
+                        str(field(request, "plan", str)),
+                    )
+                }
             elif isinstance(operation, str) and operation.startswith("index-"):
                 response = {"result": await dispatch_index(workflow, store.root_fd, request)}
             elif isinstance(operation, str) and operation.startswith(("workflow-", "integrate-")):
@@ -542,6 +623,29 @@ def parser() -> argparse.ArgumentParser:
     submit_model.add_argument("id")
     submit_model.add_argument("route", choices=("codex", "ollama"))
     submit_model.add_argument("packet_file", type=Path)
+    role_model = commands.add_parser("model-role-submit")
+    role_model.add_argument("id")
+    role_model.add_argument("role", choices=tuple(ROLES))
+    role_model.add_argument("packet_file", type=Path)
+    role_model.add_argument("--memory", default="")
+    setting = commands.add_parser("role-configure")
+    setting.add_argument("role", choices=("project", *ROLES))
+    setting.add_argument("route", choices=("codex", "ollama"))
+    setting.add_argument("tokens", type=int)
+    for memory_command in ("role-memory-show", "role-memory-set"):
+        memory = commands.add_parser(memory_command)
+        memory.add_argument("role", choices=tuple(ROLES))
+        memory.add_argument("id")
+        if memory_command == "role-memory-set":
+            memory.add_argument("text")
+    goal = commands.add_parser("engineering-propose")
+    goal.add_argument("id")
+    goal.add_argument("branch")
+    goal.add_argument("goal")
+    goal.add_argument("--memory", default="")
+    draft = commands.add_parser("engineering-draft")
+    draft.add_argument("id")
+    draft.add_argument("plan")
     for name in ("show", "events", "approve", "run", "cancel", "accept"):
         command = commands.add_parser(f"model-{name}")
         command.add_argument("id")
@@ -707,6 +811,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "title",
                 "number",
                 "integration_id",
+                "role",
+                "tokens",
+                "goal",
+                "memory",
+                "text",
+                "plan",
             ):
                 if hasattr(args, key):
                     payload[key] = getattr(args, key)
@@ -716,7 +826,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if len(data) > 4096:
                     raise Denied("replacement exceeds 4096 bytes")
                 payload["replacement"] = data.decode("utf-8")
-            if args.command == "model-submit":
+            if args.command in {"model-submit", "model-role-submit"}:
                 with args.packet_file.open("rb") as stream:
                     data = stream.read(2049)
                 if len(data) > 2048:

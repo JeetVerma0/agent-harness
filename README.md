@@ -77,6 +77,20 @@ Use `model-cancel request VERSION` from another terminal to interrupt an active 
 
 Use `index-refresh BRANCH` to capture tracked supported files from the current checkout. The index reports the Git revision and dirty overlay digest. `index-query graph QUERY` returns bounded source spans. Use `index-embed` to populate the local embedding cache in batches and `index-query hybrid QUERY` to use cached vectors in ranking. No index operation sends files to a cloud provider.
 
+### Start from a natural-language request
+
+Use an existing committed repository with a tracked `validate.py` and start a coordinator configured for Codex as described above. Refresh the index of the checked-out base. Run `engineering-propose plan main 'Describe the change and name the relevant source symbol'`. This prepares a bounded request with retrieved excerpts. Inspect its packet and digest before calling `model-approve plan VERSION DIGEST` and `model-run plan NEW_VERSION`.
+
+Review the returned summary and exact edits. Use `model-accept plan VERSION RESULT_DIGEST` and then `engineering-draft work plan`. The compiler resolves the original blobs and creates patch, testing, review and security nodes. It rejects unsupported output, changed snapshots and edits outside the reviewed packet. It supports small replacements to existing indexed files. The owner supplies neither patch files nor a DAG manifest in this flow. Review the drafted workflow, approve its digest, run it, and follow the integration commands below. A failed validation blocks the commit.
+
+### Configure roles and memory
+
+Use `role-configure project codex 24000` for a project default and `role-configure planning codex 12000` for an override. The budgets cover one or two reservations per request, at 12,000 tokens for Codex and 5,000 for Ollama. Provider receipts settle actual usage. Missing receipts retain the reservation. A budget is a local admission and acceptance limit.
+
+Use `model-role-submit ID ROLE PACKET_FILE` to select the effective route for a named role. Add `--memory NOTE` to include an entry explicitly in the packet. Set or inspect notes with `role-memory-set ROLE NOTE TEXT` and `role-memory-show ROLE NOTE`. An empty value deletes a note. Notes are local to the project and role, with no automatic sharing. Review any selected note before approving cloud disclosure. The engineering workflow requires Codex's structured output. The Ollama route remains available for local summaries.
+
+### Submit or integrate a workflow
+
 Run `workflow-roles` for the role input and output contracts. Submit a JSON manifest with `workflow-submit ID FILE`. Each node names its role, predecessor IDs, and role-specific input. `plan` can reference an accepted cloud plan from this project or be `null` for an owner-authored workflow.
 
 ```json
@@ -134,7 +148,7 @@ The archive excludes untracked files, dirty source overlays, repository indexes,
 
 ## Local dashboard and release policy
 
-With a project coordinator running, run `python3 -m agent_harness dashboard --launch-file ~/.agent-harness/dashboard.link` and open the one-time URL stored in the private state file. The dashboard binds to IPv4 loopback. It displays project workflows, review and approval state, roles, Git history, usage totals and paginated graph edges. Workflow commands use the same authorization checks as the CLI.
+With a project coordinator running, run `python3 -m agent_harness dashboard --launch-file ~/.agent-harness/dashboard.link` and open the one-time URL stored in the private state file. The dashboard binds to IPv4 loopback. It displays workflows, approvals, roles, activity, recent release findings, Git history, per-role model usage and paginated graph edges. Activity and usage refresh while the page is visible. Security results describe the revision assessed. Workflow commands use the same authorization checks as the CLI.
 
 Use `release-check INTEGRATION_ID --signing-key PATH/issuer.key` to assess a validated local integration. A report contains the exact commit and tree, security findings, a CycloneDX SBOM and, when all gates pass, an ML-DSA-65 attestation. The supported release profile is pure offline Python. Networked applications, password handling, unverified package installations and unsupported language profiles stay blocked until their evidence can be assessed. See the [default security policy](docs/security-policy.md) for migration, audit scope and external integration limits.
 

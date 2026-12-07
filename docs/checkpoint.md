@@ -1,6 +1,6 @@
 # Session checkpoint
 
-The latest status is in [Stage 1 audit checkpoint](#stage-1-audit-checkpoint). Prior milestone records follow.
+The latest status is in [Phase 7](#phase-7). Prior milestone records follow.
 
 Phase 0 is published as `d441dc2`. Phase 1 is published as `c7097b5`. The [README](../README.md) contains clean-profile commands and the acceptance test entry point.
 
@@ -74,3 +74,11 @@ Ruff lint and format, strict mypy and 34 tests passed in 244.008 seconds. The sa
 Phases 0–6 are published through `182e400`. The Stage 1 audit passed Ruff lint and formatting, strict mypy, JavaScript syntax checking and all 34 tests in 262.815 seconds. The offline recovery matrix passed all 240 crash trials. The live benchmark completed 60 synthetic pairs using Codex CLI 0.174.0. The harness returned 47 correct plans to standalone Codex's 26, with 22.01% median total-token savings. The runner, configuration and per-turn evidence are versioned in `benchmarks/`.
 
 Read the [engineering audit](stage1-audit.md) for reproduction and open findings. No live benchmark calls are pending. The release assessor supports pure offline Python. Hosted authentication, hash-verified dependency builds with automatic remediation, other runtime profiles and tool-enabled coding benchmarks still need evidence. Stage 2 work has not started. Its first design task is to define an independently testable template and its release evidence profile before introducing another runtime.
+
+## Phase 7
+
+Schema 7 adds project and role provider settings, owner-managed role memory and scoped token budgets. An approved natural-language request can produce a reviewed edit plan and a generated workflow. The existing Git and sandbox gates validate its exact candidate before the owner approves integration. The dashboard shows recent activity, per-role usage, and recorded release findings.
+
+Ruff lint and formatting, strict mypy, JavaScript syntax and all 35 regression tests passed. The suite took 243.077 seconds and included the 240 offline SIGKILL trials. A separate live Codex fixture completed a five-node workflow and a validated commit on a separate branch, using 5,917 input and 76 output tokens. The source branch stayed unchanged. The authenticated 100-edge dashboard test measured 14.70 ms p95. The 1,000-task fixture peaked at 31,656 KiB RSS.
+
+Phase 8 is pending. Start with capability-specific release findings and project-scoped hash verification, advisory rescanning and sandboxed validation for dependency remediation. Preserve existing post-quantum defaults and block unsupported release profiles. A dedicated browser walkthrough of the new dashboard views and onboarding on a second host remain unverified. Phase 9 and Stage 2 remain on hold.

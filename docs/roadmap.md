@@ -10,6 +10,7 @@ Each row delivers an independently exercisable user workflow. Completion require
 | 4 · Evaluated parallel workflow; 3 | Role manifests, DAG scheduler, incremental index, context assembler, review and integration for a small application. | Demonstrate independent task overlap, blocked dependency, path conflict serialization, approved atomic integration, paired retrieval evaluation and crash reconciliation. Exercise all role contracts independently. | At most two task workers and one model load; whole workflow peak under 16 GiB including Ollama, no sustained swap growth. |
 | 5 · Remote collaboration and restore; 4 | Broker creates authorized checkpoint branch and PR, syncs issue state and CI, exports encrypted snapshots. | Dedicated test repo; refuse unapproved push, scan outgoing history, retry ambiguous PR creation without duplicates, reject stale CI, restore refs, artifacts and state on clean machine. | One remote mutation per repo at once, free space for two complete snapshots plus staging. |
 | 6 · Dashboard and release hardening; 5 | Local dashboard exposes projects, roles, task controls, approvals, graph, Git history and usage. Evaluate signing and additional language adapters independently. | CLI and dashboard yield identical policy decisions; enforce session auth, origin and CSRF checks. Test cursor replay, large graph pagination, key rotation and migration before enabling signing. | Paginate events and graph queries, target under 500 ms p95 for 100-node view on reference laptop. |
+| 7 · Orchestration and usability; 6 | Project and role routes, private role memory and model budgets. Compile reviewed model proposals to the existing validated workflow. Show activity, role-level usage and security findings in the dashboard. | Test refused dispatch before approval, scoped artifact compilation, protected validator, restart, project isolation and a natural-language request through a validated commit on a separate branch. | Reuse one provider turn, bounded retrieval packets and existing worker limits. |
 
 ## Measurement protocol
 
@@ -25,6 +26,6 @@ Confirm app-server turn isolation, login refresh and limit reporting before send
 
 ## Product stages
 
-The numbered delivery slices above belong to Stage 1. Its default security policy and evidence limits are documented separately. Stage 1 ends with an engineering audit and reproducible baselines that distinguish packet counts from live provider usage.
+The numbered delivery slices above belong to Stage 1. The existing planning benchmark is its planning baseline. The owner scheduled the coding benchmark separately as Phase 9 after manual real-world testing.
 
 Stage 2 will add provider-independent engineering templates, minimal-input generation and reusable application workflows. Stage 3 reserves optional Hermes integration, verified procedural memory and independently usable features. Stage 4 reserves constrained replanning, failure fingerprinting and duplicate-attempt prevention. Later stages use comparative benchmarks and independent security reviews to choose improvements.

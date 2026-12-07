@@ -58,12 +58,20 @@ function drawGraph(edges) {
 
 async function graph() {
   const before = project.value;
+  const current = generation;
   const data = await rpc("dashboard-graph", {after: edgeCursor});
-  if (project.value !== before) return;
+  if (project.value !== before || current !== generation) return;
   drawGraph(data.edges);
   list("graph", data.edges.map((row) => `${row.source} → ${row.target}`));
   edgeCursor = data.cursor;
   el("more").disabled = !data.more;
+}
+
+function monitoring(data) {
+  el("usage").textContent = `${data.usage.attempts} attempts · ${data.usage.charged} charged or reserved tokens · ${data.usage.unknown} unknown usage receipts`;
+  list("by-role", data.by_role.map((row) => `${row.role} (${row.route}) · ${row.input} input (${row.cached} cached) · ${row.output} output · ${row.charged} charged or reserved · ${row.unknown} unknown`));
+  list("activity", data.activity.map((row) => `${new Date(row.timestamp / 1e6).toLocaleTimeString()} · ${row.job}${row.node ? ` / ${row.node}` : ""} · ${row.status}`));
+  list("security", data.security.length ? data.security.map((row) => `${row.integration} ${row.commit.slice(0, 10)} · ${row.ready_at_assessment ? "passed at assessment" : `${row.count} findings`} ${row.rules.join(", ")}`) : ["No release assessments recorded."]);
 }
 
 function button(label, action) {
@@ -87,7 +95,7 @@ async function refresh() {
   if (current !== generation) return;
   list("git", data.history.map((row) => `${row.commit.slice(0, 10)} ${row.subject}`));
   list("roles", Object.entries(roles).map(([role, item]) => `${role}: ${item.instruction}`));
-  el("usage").textContent = `${data.usage.attempts} attempts · ${data.usage.charged} charged or reserved tokens · ${data.usage.unknown} unknown usage receipts`;
+  monitoring(data);
   el("workflows").replaceChildren(...data.workflows.map((item) => {
     const row = document.createElement("div");
     const info = document.createElement("span");
@@ -151,5 +159,18 @@ async function start() {
     status.textContent = error.message;
   }));
   await refresh();
+  async function poll() {
+    const current = generation;
+    if (project.value && !document.hidden) {
+      try {
+        const data = await rpc("dashboard-overview");
+        if (current === generation) monitoring(data);
+      } catch (error) {
+        if (current === generation) status.textContent = error.message;
+      }
+    }
+    setTimeout(poll, 4000);
+  }
+  setTimeout(poll, 4000);
 }
 start().catch((error) => { status.textContent = error.message; });

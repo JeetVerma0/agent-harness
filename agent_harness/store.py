@@ -176,6 +176,22 @@ PRAGMA user_version=6;
 """
 
 
+ROLE_SCHEMA = """
+CREATE TABLE role_settings(
+    role TEXT PRIMARY KEY, route TEXT NOT NULL, tokens INTEGER NOT NULL
+);
+CREATE TABLE role_memory(
+    role TEXT NOT NULL, name TEXT NOT NULL, text TEXT NOT NULL,
+    PRIMARY KEY(role,name)
+);
+CREATE TABLE role_request(
+    job TEXT PRIMARY KEY REFERENCES model_job(id), role TEXT NOT NULL,
+    tokens INTEGER NOT NULL, scope TEXT NOT NULL
+);
+PRAGMA user_version=7;
+"""
+
+
 class Task(TypedDict):
     id: str
     path: str
@@ -253,7 +269,10 @@ def open_db(directory: Path) -> sqlite3.Connection:
             except sqlite3.Error:
                 db.rollback()
                 raise
-        elif version != 6:
+            version = 6
+        if version == 6:
+            db.executescript("BEGIN IMMEDIATE;\n" + ROLE_SCHEMA + "\nCOMMIT;")
+        elif version != 7:
             raise Denied("unsupported state schema version")
         return db
     except BaseException:

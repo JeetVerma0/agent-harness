@@ -55,8 +55,18 @@ class JobEvent(TypedDict):
     timestamp: int
 
 
-def identity(route: str, packet: str) -> str:
-    binding = json.dumps([POLICY, route, MODEL if route == "codex" else [CHAT, EMBED], packet])
+@dataclass(frozen=True)
+class RoleRequest:
+    role: str
+    tokens: int
+    scope: str = ""
+
+
+def identity(route: str, packet: str, role: RoleRequest | None = None) -> str:
+    fields: list[object] = [POLICY, route, MODEL if route == "codex" else [CHAT, EMBED], packet]
+    if role is not None:
+        fields.extend((role.role, role.tokens, role.scope))
+    binding = json.dumps(fields)
     return hashlib.sha256(binding.encode()).hexdigest()
 
 
@@ -87,6 +97,7 @@ class ModelJobs:
         return [cast(Attempt, dict(row)) for row in rows]
 
     def view(self, job: Job) -> dict[str, object]:
+        role = self.role(job.id)
         result = json.loads(job.result) if job.result else None
         if isinstance(result, dict) and "embedding" in result:
             result["embedding_dimensions"] = len(result.pop("embedding"))
@@ -95,6 +106,8 @@ class ModelJobs:
             "version": job.version,
             "status": job.status,
             "route": job.route,
+            "role": role.role if role else None,
+            "token_budget": role.tokens if role else None,
             "packet": job.packet,
             "digest": job.digest,
             "result": result,
@@ -131,7 +144,13 @@ class ModelJobs:
             raise Denied("stale model request version")
         self.event(job.id, job.version + 1, status)
 
-    def submit(self, key: str, route: str, packet: str) -> Job:
+    def role(self, key: str) -> RoleRequest | None:
+        row = self.db.execute(
+            "SELECT role,tokens,scope FROM role_request WHERE job=?", (key,)
+        ).fetchone()
+        return RoleRequest(*row) if row is not None else None
+
+    def submit(self, key: str, route: str, packet: str, role: RoleRequest | None = None) -> Job:
         if (
             route not in {"codex", "ollama"}
             or not 12 <= len(packet.encode()) <= 2048
@@ -139,7 +158,7 @@ class ModelJobs:
         ):
             raise Denied("invalid model route or packet length")
         scan(packet)
-        digest = identity(route, packet)
+        digest = identity(route, packet, role)
         with self.db:
             inserted = self.db.execute(
                 "INSERT INTO model_job(id, version, status, route, packet, digest) "
@@ -147,6 +166,11 @@ class ModelJobs:
                 (key, route, packet, digest),
             )
             if inserted.rowcount:
+                if role is not None:
+                    self.db.execute(
+                        "INSERT INTO role_request VALUES(?,?,?,?)",
+                        (key, role.role, role.tokens, role.scope),
+                    )
                 self.event(key, 1, "proposed")
             job = self.job(key)
             if job.digest != digest:
@@ -158,7 +182,7 @@ class ModelJobs:
         if (
             job.version != version
             or job.digest != digest
-            or job.digest != identity(job.route, job.packet)
+            or job.digest != identity(job.route, job.packet, self.role(key))
             or job.status not in {"proposed", "paused", "cancelled", "approved"}
         ):
             raise Denied("stale model approval or packet")
@@ -179,6 +203,7 @@ class ModelJobs:
 
     async def run(self, key: str, version: int) -> Job:
         job = self.job(key)
+        role = self.role(key)
         if job.status in {"completed", "accepted"}:
             return job
         if (
@@ -186,7 +211,7 @@ class ModelJobs:
             or job.status != "approved"
             or (job.expires or 0) <= int(time.time())
             or job.approval_policy != POLICY
-            or job.digest != identity(job.route, job.packet)
+            or job.digest != identity(job.route, job.packet, role)
         ):
             raise Denied("current model packet approval required")
         scan(job.packet)
@@ -194,7 +219,8 @@ class ModelJobs:
         if len(history) >= MAX_ATTEMPTS:
             raise Denied("model request has exhausted its attempt budget")
         reserve = TURN_BUDGET if job.route == "codex" else LOCAL_BUDGET
-        if sum(previous["charged"] for previous in history) + reserve > MAX_ATTEMPTS * reserve:
+        budget = role.tokens if role is not None else MAX_ATTEMPTS * reserve
+        if sum(previous["charged"] for previous in history) + reserve > budget:
             raise Denied("model request has exhausted its token budget")
         lock_dir = Path(f"/run/user/{os.getuid()}")
         private_directory(lock_dir)
