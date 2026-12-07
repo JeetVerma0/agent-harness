@@ -1,0 +1,44 @@
+[
+  {
+    "package": "ruff",
+    "version": "0.17.6",
+    "advisories": [],
+    "latency_ms": 702
+  },
+  {
+    "package": "mypy",
+    "version": "2.4.1",
+    "advisories": [],
+    "latency_ms": 597
+  },
+  {
+    "package": "ast-serialize",
+    "version": "0.13.1",
+    "advisories": [],
+    "latency_ms": 707
+  },
+  {
+    "package": "librt",
+    "version": "0.17.0",
+    "advisories": [],
+    "latency_ms": 1035
+  },
+  {
+    "package": "mypy-extensions",
+    "version": "1.2.0",
+    "advisories": [],
+    "latency_ms": 720
+  },
+  {
+    "package": "pathspec",
+    "version": "1.1.1",
+    "advisories": [],
+    "latency_ms": 624
+  },
+  {
+    "package": "typing-extensions",
+    "version": "4.16.0",
+    "advisories": [],
+    "latency_ms": 716
+  }
+]

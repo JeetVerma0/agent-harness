@@ -1,6 +1,6 @@
 # Agent Harness
 
-A local-first engineering runtime for one developer working across independent repositories. The current release provides offline task recovery local Git changes with sandboxed validation, and approved model-assisted planning.
+A local-first engineering runtime for one developer working across independent repositories. It provides durable workflows, sandboxed Git changes, revision-scoped retrieval, approved Codex and Ollama tasks, encrypted backups, and signed release checks for supported applications.
 
 ## Run the offline slice
 
@@ -143,7 +143,7 @@ Use `release-check INTEGRATION_ID --signing-key PATH/issuer.key` to assess a val
 
 Read the [requirements and provider evidence](docs/requirements.md), [runtime design](docs/architecture.md), [threat model](docs/threat-model.md) and [delivery gates](docs/roadmap.md). The [storage and scheduling decision](docs/adr/0001-local-execution.md) records migration triggers. [Engineering rules](AGENTS.md) apply to future work.
 
-The [session checkpoint](docs/checkpoint.md) records the current implementation, measurements and next approval gate.
+The [Stage 1 engineering audit](docs/stage1-audit.md) records benchmark methods, security evidence and outstanding limitations. The [session checkpoint](docs/checkpoint.md) records milestone validation and recovery steps.
 
 ## Publishing milestones
 

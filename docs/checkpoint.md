@@ -1,13 +1,15 @@
 # Session checkpoint
 
-Phase 0 was approved and established by commit `1b1f175`. Phase 1 is on `phase-1/offline-runtime`. The [README](../README.md) contains clean-profile commands and the acceptance test entry point.
+The latest status is in [Stage 1 audit checkpoint](#stage-1-audit-checkpoint). Prior milestone records follow.
+
+Phase 0 is published as `d441dc2`. Phase 1 is published as `c7097b5`. The [README](../README.md) contains clean-profile commands and the acceptance test entry point.
 
 - The coordinator uses a foreground asyncio server, a private Unix socket and one SQLite WAL writer per project. Registration pins the root identity. Linux `openat2` resolves a relative path beneath the pinned root and refuses symlinks and mount crossings.
 - The only executable operation is a live file-size read inside the coordinator. The committed running transition serves as its execution intent. Startup can repeat the metadata read if interrupted. The database records one terminal result per operation key. A changed file may produce a different size on the repeated read.
 - Phase 1 uses task versions and an OS lock for fencing. Worker leases and external-effect reconciliation belong to later slices. The host owner and state directory parents remain trusted. Support was exercised on Ubuntu x86-64 with Python 3.13.14 and SQLite 3.53.2.
 - Four acceptance tests cover clean-profile setup, isolation, path and approval denials, cancellation, the resource gate and 240 SIGKILL trials across six transitions. Recovery preserved committed event prefixes and produced one terminal state per operation key. Run them with `python3 -m unittest discover -s tests -v`. Compilation passed. Static type checking and automated linting await an installed tool.
 - The acceptance run measured 25,580 KiB peak coordinator RSS against 256 MiB for 1,000 completed tasks, 3.29 seconds elapsed, 2.79 seconds coordinator CPU and 4,455,976 bytes of SQLite files including live WAL and shared memory.
-- Obtain approval before starting Phase 2. Its gate includes sandbox enforcement for repository subprocesses, dirty-tree preservation, stale-base rejection and secret scanning before local commits. Process SIGKILL tests in Phase 1 exercise transaction recovery. Power-loss durability and namespace/cgroup enforcement remain unverified.
+- The Phase 1 process SIGKILL tests exercise transaction recovery. The later Phase 2 gate verifies namespace and cgroup enforcement for repository subprocesses. Power-loss durability remains unverified.
 
 ## Phase 2
 
@@ -66,3 +68,9 @@ The final suite passed 30 tests in 228.497 seconds, with Ruff lint and formattin
 The local dashboard uses an expiring capability session and the CLI's coordinator commands. A headless Chrome run opened the one-time link and rendered the synthetic dependency graph. The release assessor binds an offline Python candidate's threat model, static checks, SBOM, dynamic validation and ML-DSA-65 signature to its exact Git revision. Unsupported profiles and missing evidence block readiness. Backup defaults to interoperable ML-KEM-768 CMS with AES-256-GCM. The migration fixture verified explicit RSA recovery, key revocation and signed evidence rotation.
 
 Ruff lint and format, strict mypy and 34 tests passed in 244.008 seconds. The sandbox and crash matrix remain in regression coverage. The authenticated dashboard paging test measures 100 graph edges. Stage 1's engineering audit and paired live standalone comparison are the next gate.
+
+## Stage 1 audit checkpoint
+
+Phases 0–6 are published through `182e400`. The Stage 1 audit passed Ruff lint and formatting, strict mypy, JavaScript syntax checking and all 34 tests in 262.815 seconds. The offline recovery matrix passed all 240 crash trials. The live benchmark completed 60 synthetic pairs using Codex CLI 0.174.0. The harness returned 47 correct plans to standalone Codex's 26, with 22.01% median total-token savings. The runner, configuration and per-turn evidence are versioned in `benchmarks/`.
+
+Read the [engineering audit](stage1-audit.md) for reproduction and open findings. No live benchmark calls are pending. The release assessor supports pure offline Python. Hosted authentication, hash-verified dependency builds with automatic remediation, other runtime profiles and tool-enabled coding benchmarks still need evidence. Stage 2 work has not started. Its first design task is to define an independently testable template and its release evidence profile before introducing another runtime.

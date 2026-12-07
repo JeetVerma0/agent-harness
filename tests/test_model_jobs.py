@@ -6,7 +6,7 @@ import asyncio
 import json
 import sys
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -162,7 +162,12 @@ class ProviderTests(IsolatedAsyncioTestCase):
     async def test_approved_packet_quota_recovery_and_missing_thread(self) -> None:
         with TemporaryDirectory() as name:
             directory = Path(name)
-            with closing(open_db(directory)) as db, patch.object(CodexConfig, "check"):
+            with (
+                closing(open_db(directory)) as db,
+                patch.object(CodexConfig, "check"),
+                # This protocol fake does not occupy the actual provider slot.
+                patch.object(model_jobs, "exclusive", side_effect=lambda *_: nullcontext()),
+            ):
                 jobs = ModelJobs(db, directory, CodexConfig(Path("/fixture"), Path("/fixture")))
                 initial = jobs.submit("request", "codex", PACKET)
                 with self.assertRaisesRegex(Denied, "approval"):
