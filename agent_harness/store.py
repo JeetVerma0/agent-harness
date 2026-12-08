@@ -203,6 +203,13 @@ PRAGMA user_version=8;
 """
 
 
+MODEL_PROFILE_SCHEMA = """
+CREATE TABLE model_profile(role TEXT PRIMARY KEY, profile TEXT NOT NULL);
+ALTER TABLE model_attempt ADD COLUMN provider_config TEXT;
+PRAGMA user_version=9;
+"""
+
+
 class Task(TypedDict):
     id: str
     path: str
@@ -286,7 +293,10 @@ def open_db(directory: Path) -> sqlite3.Connection:
             version = 7
         if version == 7:
             db.executescript("BEGIN IMMEDIATE;\n" + DEPENDENCY_SCHEMA + "\nCOMMIT;")
-        elif version != 8:
+            version = 8
+        if version == 8:
+            db.executescript("BEGIN IMMEDIATE;\n" + MODEL_PROFILE_SCHEMA + "\nCOMMIT;")
+        elif version != 9:
             raise Denied("unsupported state schema version")
         return db
     except BaseException:

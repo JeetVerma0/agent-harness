@@ -1,6 +1,6 @@
 # Session checkpoint
 
-The latest status is in [Phase 7 and 8 follow-through](#phase-7-and-8-follow-through). Prior milestone records follow.
+The latest status is in the [Stage 1 stabilization report](stabilization.md). Prior milestone records follow.
 
 Phase 0 is published as `d441dc2`. Phase 1 is published as `c7097b5`. The [README](../README.md) contains clean-profile commands and the acceptance test entry point.
 

@@ -39,8 +39,13 @@ for line in sys.stdin:
     key=msg.get('id')
     op=msg['method']
     if op=='initialize':
+        if scenario=='startup':
+            break
         emit(id=key,result={'userAgent':'Codex fixture'})
     elif op in {'thread/start','thread/resume'}:
+        if scenario=='auth':
+            emit(id=key,error={'message':'authentication expired'})
+            continue
         thread='thread-fixture'
         if op=='thread/resume':
             thread=msg['params']['threadId']
@@ -51,6 +56,8 @@ for line in sys.stdin:
             'instructionSources':[],'model':'gpt-6.2-sol',
             'sandbox':{'type':'readOnly','networkAccess':False}})
     elif op=='turn/start':
+        if scenario=='disconnect':
+            break
         emit(id=key,result={'turn':{'id':'turn-fixture'}})
         if scenario=='interrupt':
             continue
@@ -141,6 +148,28 @@ class ProviderTests(IsolatedAsyncioTestCase):
 
                 with self.assertRaisesRegex(ProviderStopped, expected):
                     await app.plan(thread, PACKET, checkpoint, stop)
+
+    async def test_unknown_usage_distinguishes_startup_and_dispatched_disconnect(self) -> None:
+        with TemporaryDirectory() as scratch, closing(open_db(Path(scratch))) as db:
+            jobs = ModelJobs(db, Path(scratch), CodexConfig(Path("/fixture"), Path("/fixture")))
+            with (
+                patch.object(CodexConfig, "check"),
+                patch.object(model_jobs, "exclusive", return_value=nullcontext()),
+            ):
+                for scenario, expected, charge in (
+                    ("startup", "disconnected", 0),
+                    ("auth", "codex login", 0),
+                    ("disconnect", "disconnected", 12_000),
+                ):
+                    request = jobs.submit(scenario, "codex", PACKET)
+                    ready = jobs.approve(request.id, request.version, request.digest)
+                    with patch.object(model_jobs, "codex", return_value=fake_app(scenario)):
+                        paused = await jobs.run(ready.id, ready.version)
+                    self.assertEqual(paused.status, "paused")
+                    self.assertIn(expected, paused.error or "")
+                    attempt = jobs.attempts(paused.id)[0]
+                    self.assertEqual(attempt["charged"], charge)
+                    self.assertIsNone(attempt["input"])
         self.assertEqual(parse_plan(json.dumps(PLAN)), PLAN)
 
     async def test_proxy_rejects_other_hosts_and_dials_only_the_allowed_target(self) -> None:

@@ -10,30 +10,54 @@
 <body>
 <main>
   <header><h1>Agent Harness</h1><p id="status" role="status">Connecting to the coordinator…</p></header>
-  <nav>
+  <nav aria-label="Project workspace">
     <label>Project <select id="projects" disabled></select></label>
     <button id="refresh" disabled>Refresh</button>
   </nav>
-  <section>
-    <h2>Prepare a reviewed request</h2>
-    <form id="engineering">
-      <label>Request ID <input name="id" required maxlength="48"></label>
-      <label>Base branch <input name="branch" value="main" required></label>
-      <label>Goal <input name="goal" required maxlength="512"></label>
-      <label>Mode <select name="execution"><option>auto</option><option>fast</option><option>standard</option><option>full</option></select></label>
-      <label>Agent selection <select name="selection"><option>automatic</option><option>review</option><option>manual</option></select></label>
-      <label>Review or manual edit roles <input name="agents" placeholder="backend,documentation"></label>
-      <label>Indexing <select name="indexing"><option>auto</option><option>full</option><option>skip</option></select></label>
-      <label>Target paths <input name="paths" placeholder="app.py,tests/test_app.py"></label>
-      <button>Prepare packet</button>
+  <p id="project-info"></p>
+  <details id="project-management" hidden>
+    <summary>Create or register a project</summary>
+    <form id="project-form">
+      <label>Project name <input name="project" required pattern="[a-z0-9][a-z0-9-]{0,31}"></label>
+      <label>Absolute repository path <input name="path" required></label>
+      <label>Operation <select name="op"><option value="project-create">Create a new repository</option><option value="project-register">Register an existing repository</option></select></label>
+      <button>Open project</button>
     </form>
-    <pre id="packet"></pre>
+  </details>
+  <section id="request-workspace">
+    <h2>What would you like to build?</h2>
+    <form id="engineering">
+      <label for="goal">Request</label>
+      <textarea id="goal" name="goal" required minlength="12" maxlength="512" rows="3" placeholder="Describe a feature, fix or new application"></textarea>
+      <details>
+        <summary>Advanced settings</summary>
+        <label>Base branch <input name="branch" placeholder="Current branch"></label>
+        <label>Mode <select name="execution"><option>auto</option><option>fast</option><option>standard</option><option>full</option></select></label>
+        <label>Agent selection <select name="selection"><option>automatic</option><option>review</option><option>manual</option></select></label>
+        <label>Review or manual edit roles <input name="agents" placeholder="backend,documentation"></label>
+        <label>Indexing <select name="indexing"><option>auto</option><option>full</option><option>skip</option></select></label>
+        <label>Target paths <input name="paths" placeholder="Discover automatically"></label>
+        <label>Codex model <input name="model" placeholder="Use configured model"></label>
+        <label>Reasoning effort <input name="effort" placeholder="Use configured effort"></label>
+      </details>
+      <button id="prepare-request" disabled>Prepare request</button>
+    </form>
   </section>
-  <section>
-    <h2>Workflows and approvals</h2><div id="workflows"></div>
+  <section aria-labelledby="execution-heading">
+    <h2 id="execution-heading">Request review and execution</h2>
+    <p id="work-state" role="status">Select a project to start.</p>
+    <div id="work-actions"></div>
+    <p id="work-usage"></p>
+    <ul id="work-nodes"></ul>
+    <pre id="packet" hidden></pre>
+    <details><summary>Recent requests</summary><div id="recent-work"></div></details>
+  </section>
+  <details class="panel">
+    <summary>Advanced workflow controls</summary>
+    <div id="workflows"></div>
     <ul id="workflow-dependencies" aria-label="Selected workflow dependencies"></ul>
     <pre id="detail"></pre>
-  </section>
+  </details>
   <section><h2>Recent activity</h2><ul id="activity"></ul></section>
   <section>
     <h2>Repository graph</h2>
@@ -52,6 +76,12 @@
       <label>Provider <select name="route"><option>codex</option><option>ollama</option></select></label>
       <label>Request token budget <input name="tokens" type="number" value="12000" min="5000" max="24000" required></label>
       <button>Save settings</button>
+    </form>
+    <form id="model-profile">
+      <label>Scope <select id="profile-role" name="role"><option>project</option></select></label>
+      <label>Codex model <input name="model" placeholder="Choose a model listed by doctor"></label>
+      <label>Reasoning effort <input name="effort" placeholder="Choose an effort listed by doctor"></label>
+      <button>Save model profile</button>
     </form>
     <ul id="roles"></ul>
   </section>

@@ -15,6 +15,7 @@ from collections.abc import Sequence
 from contextlib import closing
 from pathlib import Path
 from typing import TypeAlias, cast
+from uuid import uuid4
 
 from . import dependency, engineering
 from .backup import create_backup, restore_backup, revoke_recipient
@@ -24,8 +25,11 @@ from .crypto_policy import keygen
 from .dashboard import serve_dashboard
 from .git_change import git, source_head
 from .github_remote import GithubCLI, RemoteEffects
+from .guided import Guided
 from .integration import Integration
+from .launcher import Projects
 from .model_jobs import JobEvent, ModelJobs
+from .model_options import configure as configure_model
 from .ollama_provider import CHAT, EMBED, embed_texts, embedding_identity
 from .ollama_provider import request as ollama_request
 from .release_policy import evaluate as evaluate_release
@@ -171,6 +175,8 @@ async def dispatch_model(
                 str(field(request, "role", str)),
                 str(field(request, "packet", str)),
                 str(request.get("memory", "")),
+                model=str(request.get("model", "")),
+                effort=str(request.get("effort", "")),
             )
         case "model-show":
             job = jobs.job(key)
@@ -347,14 +353,14 @@ def dashboard_data(changes: LocalChanges, message: dict[str, object]) -> dict[st
     ).fetchall()
     usage = db.execute(
         "SELECT COUNT(*) AS attempts,COALESCE(SUM(charged),0) AS charged, "
-        "COALESCE(SUM(CASE WHEN input IS NULL OR output IS NULL THEN 1 ELSE 0 END),0) AS unknown "
+        "COALESCE(SUM(CASE WHEN charged>0 AND (input IS NULL OR output IS NULL) THEN 1 ELSE 0 END),0) AS unknown "
         "FROM model_attempt"
     ).fetchone()
     by_role = db.execute(
         "SELECT COALESCE(r.role,'unassigned') AS role, j.route, COUNT(*) AS attempts, "
         "SUM(a.charged) AS charged, COALESCE(SUM(a.input),0) AS input, "
         "COALESCE(SUM(a.cached),0) AS cached, COALESCE(SUM(a.output),0) AS output, "
-        "SUM(a.input IS NULL OR a.output IS NULL) AS unknown FROM model_attempt a "
+        "SUM(a.charged>0 AND (a.input IS NULL OR a.output IS NULL)) AS unknown FROM model_attempt a "
         "JOIN model_job j ON a.job=j.id LEFT JOIN role_request r ON a.job=r.job "
         "GROUP BY COALESCE(r.role,'unassigned'),j.route ORDER BY 1,2"
     ).fetchall()
@@ -466,6 +472,23 @@ async def handle(
                         int(field(request, "tokens", int)),
                     )
                 }
+            elif operation == "role-model":
+                role = str(field(request, "role", str))
+                if role not in ROLES and role != "project":
+                    raise Denied("Unknown model configuration scope")
+                config = {
+                    name: field(request, name, kind)
+                    for name, kind in (
+                        ("model", str),
+                        ("effort", str),
+                        ("context_bytes", int),
+                        ("output_bytes", int),
+                        ("timeout", int),
+                        ("attempts", int),
+                    )
+                    if name in request
+                }
+                response = {"result": configure_model(models.db, role, config)}
             elif operation in {"role-memory-show", "role-memory-set"}:
                 response = {
                     "result": engineering.memory(
@@ -485,13 +508,16 @@ async def handle(
                         )
                     )
                 }
-            elif operation == "engineering-propose":
+            elif operation in {"engineering-propose", "work-propose"}:
+                guided = operation == "work-propose"
                 options = engineering.Routing(
                     mode=str(request.get("execution", "auto")),
                     selection=str(request.get("selection", "automatic")),
                     indexing=str(request.get("indexing", "auto")),
                     roles=tuple(filter(None, str(request.get("agents", "")).split(","))),
-                    paths=tuple(filter(None, str(request.get("paths", "")).split(","))),
+                    paths=engineering.target_fields(str(field(request, "paths", str)))
+                    if "paths" in request
+                    else (),
                     task_tokens=int(field(request, "task_tokens", int))
                     if "task_tokens" in request
                     else 0,
@@ -500,9 +526,25 @@ async def handle(
                     else 0,
                     triage=str(request.get("triage", "")),
                     escalate=str(request.get("escalate", "")),
+                    guided=guided,
+                    model=str(request.get("model", "")),
+                    effort=str(request.get("effort", "")),
                 )
-                branch = str(field(request, "branch", str))
-                mode, _ = engineering.classify(str(field(request, "goal", str)), options)
+                branch = str(request.get("branch", "")).strip()
+                if guided and not branch:
+                    branch = (
+                        git(
+                            "--git-dir",
+                            str(changes.source / ".git"),
+                            "symbolic-ref",
+                            "--short",
+                            "HEAD",
+                        )
+                        .decode()
+                        .strip()
+                    )
+                goal = str(field(request, "goal", str)).strip()
+                mode, _ = engineering.classify(goal, options)
                 if options.indexing == "full" or (
                     options.indexing == "auto"
                     and (mode != "fast" or bool(options.triage))
@@ -515,13 +557,42 @@ async def handle(
                 job = engineering.propose(
                     models,
                     workflow,
-                    str(field(request, "id", str)),
+                    str(field(request, "id", str))
+                    if "id" in request or not guided
+                    else uuid4().hex[:16],
                     branch,
-                    str(field(request, "goal", str)),
+                    goal,
                     str(request.get("memory", "")),
                     options,
                 )
-                response = {"result": models.view(job)}
+                response = {
+                    "result": Guided(models, workflow, integration).view(job.id)
+                    if guided
+                    else models.view(job)
+                }
+            elif operation in {
+                "work-show",
+                "work-list",
+                "work-send",
+                "work-build",
+                "work-validate",
+                "work-integrate",
+            }:
+                session = Guided(models, workflow, integration)
+                if operation == "work-list":
+                    response = {"result": session.list()}
+                else:
+                    identifier = str(field(request, "id", str))
+                    response = {
+                        "result": session.view(identifier)
+                        if operation == "work-show"
+                        else await session.act(
+                            operation,
+                            identifier,
+                            int(field(request, "version", int)) if "version" in request else 0,
+                            str(field(request, "digest", str)) if "digest" in request else "",
+                        )
+                    }
             elif operation == "engineering-draft":
                 response = {
                     "result": engineering.compile_plan(
@@ -539,6 +610,29 @@ async def handle(
                 response = {"result": dispatch_remote(remote, request)}
             elif operation in {"dashboard-overview", "dashboard-graph"}:
                 response = {"result": dashboard_data(changes, request)}
+            elif operation == "project-info":
+                project = registered_root(changes.db)
+                try:
+                    branch = (
+                        git(
+                            "--git-dir",
+                            str(changes.source / ".git"),
+                            "symbolic-ref",
+                            "--short",
+                            "HEAD",
+                        )
+                        .decode()
+                        .strip()
+                    )
+                except Denied:
+                    branch = None
+                response = {
+                    "result": {
+                        "repository": str(project[0]) if project else None,
+                        "branch": branch,
+                        "codex": models.config is not None,
+                    }
+                }
             elif operation == "release-check":
                 signing_key = (
                     Path(str(field(request, "signing_key", str)))
@@ -681,6 +775,7 @@ def parser() -> argparse.ArgumentParser:
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--state", type=Path, default=Path.home() / ".agent-harness")
     cli.add_argument("--project")
+    cli.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     commands = cli.add_subparsers(dest="command", required=True)
     diagnostics = commands.add_parser("doctor")
     diagnostics.add_argument("--codex-bin", type=Path)
@@ -688,12 +783,26 @@ def parser() -> argparse.ArgumentParser:
     dashboard = commands.add_parser("dashboard")
     dashboard.add_argument("--port", type=int, default=0)
     dashboard.add_argument("--launch-file", type=Path, required=True)
+    start = commands.add_parser("start", help="open the local project workspace")
+    start.add_argument("--port", type=int, default=0)
+    start.add_argument("--launch-file", type=Path)
+    work = commands.add_parser("work", help="walk through a reviewed engineering request")
+    work.add_argument("goal", nargs="?")
+    work.add_argument("--resume")
+    work.add_argument("--branch", default="")
+    work.add_argument("--paths", default="")
+    work.add_argument("--execution", choices=("auto", "fast", "standard", "full"), default="auto")
+    work.add_argument("--model", default="")
+    work.add_argument("--effort", default="")
     commands.add_parser("register").add_argument("root", type=Path)
     commands.add_parser("init-project").add_argument("root", type=Path)
     server = commands.add_parser("serve")
     server.add_argument("--codex-bin", type=Path)
     server.add_argument("--codex-auth-file", type=Path)
     server.add_argument("--offline", action="store_true")
+    server.add_argument(
+        "--auto-codex", action="store_true", help="discover a local Codex installation"
+    )
     server.add_argument("--github")
     commands.add_parser("events").add_argument("--after", type=int, default=0)
     for name in ("submit", "show", "approve", "run", "cancel"):
@@ -729,6 +838,14 @@ def parser() -> argparse.ArgumentParser:
     role_model.add_argument("role", choices=tuple(ROLES))
     role_model.add_argument("packet_file", type=Path)
     role_model.add_argument("--memory", default="")
+    role_model.add_argument("--model", default="")
+    role_model.add_argument("--effort", default="")
+    profile = commands.add_parser("role-model")
+    profile.add_argument("role", choices=("project", *ROLES))
+    profile.add_argument("--model")
+    profile.add_argument("--effort")
+    for name in ("context-bytes", "output-bytes", "timeout", "attempts"):
+        profile.add_argument(f"--{name}", type=int)
     repair = commands.add_parser("change-remediate")
     repair.add_argument("id")
     repair.add_argument("branch")
@@ -750,6 +867,8 @@ def parser() -> argparse.ArgumentParser:
     goal.add_argument("branch")
     goal.add_argument("goal")
     goal.add_argument("--memory", default="")
+    goal.add_argument("--model", default="")
+    goal.add_argument("--effort", default="")
     goal.add_argument("--execution", choices=("auto", "fast", "standard", "full"), default="auto")
     goal.add_argument("--selection", choices=("automatic", "review", "manual"), default="automatic")
     goal.add_argument("--indexing", choices=("auto", "full", "skip"), default="auto")
@@ -884,18 +1003,41 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser().parse_args(argv)
     try:
         if args.command == "doctor":
+            from .terminal import show_diagnostics
+
             if args.project is not None:
                 raise Denied("doctor takes no project")
-            print(json.dumps(doctor(args.state.absolute(), args.codex_bin, args.codex_auth_file)))
+            show_diagnostics(
+                doctor(args.state.absolute(), args.codex_bin, args.codex_auth_file),
+                machine=args.json or not sys.stdout.isatty(),
+            )
             return 0
-        if args.command == "dashboard":
-            if args.project is not None or not 0 <= args.port <= 65535:
-                raise Denied("dashboard binds only to an IPv4 loopback port and takes no project")
+        if args.command in {"dashboard", "start"}:
+            if (
+                args.command == "dashboard" and args.project is not None
+            ) or not 0 <= args.port <= 65535:
+                raise Denied("dashboard binds only to an IPv4 loopback port")
 
             def call(directory: Path, payload: dict[str, str | int]) -> object:
                 return asyncio.run(request(directory, payload))
 
-            serve_dashboard(args.state.absolute(), call, args.port, args.launch_file.absolute())
+            state = args.state.absolute()
+            manager = None
+            if args.command == "start":
+                private_directory(state, create=True)
+                manager = Projects(state)
+                if args.project:
+                    manager.manage(args.project, {"op": "project-open"})
+            file = args.launch_file or state / f"dashboard-{uuid4().hex[:8]}.link"
+            old_signal = signal.signal(signal.SIGTERM, signal.default_int_handler)
+            try:
+                serve_dashboard(
+                    state, call, args.port, file.absolute(), manager.manage if manager else None
+                )
+            finally:
+                signal.signal(signal.SIGTERM, old_signal)
+                if manager:
+                    manager.close()
             return 0
         if args.project is None:
             raise Denied("--project is required")
@@ -930,7 +1072,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         elif args.command == "serve":
             provider = None
-            if not args.offline:
+            if args.offline and (args.auto_codex or args.codex_bin or args.codex_auth_file):
+                raise Denied("Choose an offline coordinator or a Codex configuration")
+            if args.auto_codex or args.codex_bin or args.codex_auth_file:
                 try:
                     provider = CodexConfig.discover(args.codex_bin, args.codex_auth_file)
                 except Denied as error:
@@ -939,6 +1083,39 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(f"Cloud provider unavailable: {error}", file=sys.stderr)
             github = GithubCLI(args.github) if args.github else None
             asyncio.run(serve(directory, provider, github))
+        elif args.command == "work":
+            from .terminal import guided_work
+
+            if bool(args.goal) == bool(args.resume):
+                raise Denied("Provide a request description or --resume REQUEST")
+            initial = (
+                {"op": "work-show", "id": args.resume}
+                if args.resume
+                else {
+                    "op": "work-propose",
+                    "goal": args.goal,
+                    "execution": args.execution,
+                    "branch": args.branch,
+                    "paths": args.paths,
+                    "model": args.model,
+                    "effort": args.effort,
+                }
+            )
+            try:
+                asyncio.run(
+                    guided_work(
+                        lambda payload: request(directory, payload),
+                        initial,
+                        args.project,
+                        interactive=sys.stdout.isatty() and sys.stdin.isatty() and not args.json,
+                    )
+                )
+            except KeyboardInterrupt:
+                print(
+                    "Interrupted. Reopen the request under Recent requests to check its saved stage.",
+                    file=sys.stderr,
+                )
+                return 130
         else:
             payload: dict[str, str | int] = {"op": args.command}
             for key in (
@@ -976,8 +1153,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "sha256",
                 "triage",
                 "escalate",
+                "model",
+                "effort",
+                "context_bytes",
+                "output_bytes",
+                "timeout",
+                "attempts",
             ):
-                if hasattr(args, key):
+                if getattr(args, key, None) is not None:
                     payload[key] = getattr(args, key)
             if args.command == "change-prepare":
                 with args.replacement_file.open("rb") as stream:

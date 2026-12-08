@@ -156,7 +156,11 @@ class Integration:
 
     def approve(self, name: str, version: int, digest: str) -> dict[str, object]:
         row = self.row(name)
-        if row["status"] != "validated" or row["version"] != version or row["digest"] != digest:
+        if (
+            row["status"] not in {"validated", "approved"}
+            or row["version"] != version
+            or row["digest"] != digest
+        ):
             raise Denied("current combined-tree approval required")
         inactive_target(self.changes.source, row["branch"], row["base"])
         self.update(row, "approved", expires=int(time.time()) + APPROVAL_SECONDS)

@@ -21,6 +21,9 @@ from .workspace import Denied, private_directory, project_directory
 
 MAX_BODY = 16 * 1024
 READ = {
+    "project-info",
+    "work-show",
+    "work-list",
     "dashboard-overview",
     "dashboard-graph",
     "workflow-roles",
@@ -28,6 +31,11 @@ READ = {
     "workflow-events",
 }
 ACTION = {
+    "work-propose",
+    "work-send",
+    "work-build",
+    "work-validate",
+    "work-integrate",
     "workflow-approve",
     "workflow-run",
     "workflow-pause",
@@ -35,17 +43,21 @@ ACTION = {
     "change-cancel",
     "engineering-propose",
     "role-configure",
+    "role-model",
 }
 Rpc = Callable[[Path, dict[str, str | int]], object]
+Manage = Callable[[str, dict[str, str | int]], object]
+PROJECT_ACTIONS = {"project-open", "project-create", "project-register"}
 
 
 class DashboardServer(ThreadingHTTPServer):
     request_queue_size = 8
     daemon_threads = True
 
-    def __init__(self, state: Path, rpc: Rpc, port: int) -> None:
+    def __init__(self, state: Path, rpc: Rpc, port: int, manager: Manage | None = None) -> None:
         self.state = state
         self.rpc = rpc
+        self.manager = manager
         self.bootstrap = secrets.token_urlsafe(32)
         self.session = ""
         self.csrf = ""
@@ -97,7 +109,9 @@ class DashboardServer(ThreadingHTTPServer):
         for path in self.state.iterdir():
             try:
                 private_directory(project_directory(self.state, path.name))
-                if stat.S_ISSOCK((path / "control.sock").lstat().st_mode):
+                if self.manager is not None and (path / "state.sqlite3").is_file():
+                    names.append(path.name)
+                elif stat.S_ISSOCK((path / "control.sock").lstat().st_mode):
                     names.append(path.name)
             except (Denied, OSError):
                 continue
@@ -178,7 +192,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
             name, content_type = assets[path]
             self.reply(200, Path(__file__).with_name(name).read_bytes(), content_type)
         elif path == "/projects" and self.authenticated():
-            self.reply(200, {"projects": self.dashboard.projects()})
+            self.reply(
+                200,
+                {
+                    "projects": self.dashboard.projects(),
+                    "management": self.dashboard.manager is not None,
+                },
+            )
         else:
             self.reply(HTTPStatus.NOT_FOUND, {"error": "route unavailable"})
 
@@ -232,7 +252,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             operation = payload.get("op")
             if (
                 not isinstance(operation, str)
-                or operation not in READ | ACTION
+                or operation not in READ | ACTION | PROJECT_ACTIONS
                 or not all(
                     isinstance(key, str) and type(value) in {str, int}
                     for key, value in payload.items()
@@ -240,7 +260,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
             ):
                 raise Denied("operation unavailable in the dashboard")
             directory = project_directory(self.dashboard.state, project)
-            self.reply(200, {"result": self.dashboard.rpc(directory, payload)})
+            if operation in PROJECT_ACTIONS:
+                if self.dashboard.manager is None:
+                    raise Denied("Use the start command to manage projects in the dashboard")
+                result = self.dashboard.manager(project, payload)
+            else:
+                result = self.dashboard.rpc(directory, payload)
+            self.reply(200, {"result": result})
         except (Denied, OSError, ValueError, RecursionError) as error:
             public = (
                 str(error)
@@ -250,13 +276,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.reply(HTTPStatus.BAD_REQUEST, {"error": public})
 
 
-def serve_dashboard(state: Path, rpc: Rpc, port: int, launch_file: Path) -> None:
+def serve_dashboard(
+    state: Path, rpc: Rpc, port: int, launch_file: Path, manager: Manage | None = None
+) -> None:
     private_directory(state)
     parent = launch_file.parent.resolve(strict=True)
     if not parent.is_relative_to(state.resolve()):
         raise Denied("launch link must be written inside private harness state")
     private_directory(parent)
-    with DashboardServer(state, rpc, port) as server:
+    with DashboardServer(state, rpc, port, manager) as server:
         with launch_file.open("x") as handle:
             launch_file.chmod(0o600)
             handle.write(f"{server.origin}/#token={server.bootstrap}\n")
@@ -265,3 +293,5 @@ def serve_dashboard(state: Path, rpc: Rpc, port: int, launch_file: Path) -> None
             server.serve_forever()
         except KeyboardInterrupt:
             pass
+        finally:
+            launch_file.unlink(missing_ok=True)

@@ -15,3 +15,24 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; font-family: "IBM Plex Mon
 
 canvas { width: 100%; max-height: 36rem; background: #101b2a; border-radius: .4rem; }
 #graph { max-height: 14rem; overflow: auto; }
+
+.panel, #project-management { background: #182335; border: 1px solid #35475f; border-radius: .65rem; padding: 1rem; margin: .85rem 0; }
+#request-workspace { border-color: #6397bf; }
+#request-workspace h2 { font-size: clamp(1.25rem, 3.4vw, 1.8rem); }
+form { display: grid; gap: .75rem; }
+form label { min-width: 0; }
+textarea, input { box-sizing: border-box; min-width: 0; max-width: 100%; background: #101b2a; color: inherit; border: 1px solid #6a829e; border-radius: .4rem; padding: .6rem; font: inherit; }
+textarea { width: 100%; resize: vertical; }
+form button, #work-actions button { justify-self: start; padding: .55rem .9rem; }
+summary, button { cursor: pointer; }
+form details[open] { display: grid; gap: .55rem; }
+:focus-visible { outline: 2px solid #9bd3ff; outline-offset: 3px; }
+#recent-work { display: flex; flex-wrap: wrap; gap: .45rem; margin-top: .5rem; }
+#work-state, #project-info { overflow-wrap: anywhere; }
+#packet { max-height: 27rem; overflow: auto; background: #121d2c; border-radius: .4rem; padding: .65rem; }
+@media (max-width: 40rem) {
+  main { margin: 1rem auto; }
+  section, .panel { padding: .85rem; }
+  form details label { display: grid; gap: .25rem; }
+  nav { flex-wrap: wrap; }
+}

@@ -10,6 +10,17 @@ python3 -m agent_harness doctor
 
 Verify that `openat2` and `unix_socket` are available. For write-capable work, also check `command -v git bwrap systemd-run` and `systemctl --user show-environment >/dev/null`. The validation worker independently checks the effective kernel limits before executing repository code. Authenticate Codex with its official CLI, and authenticate GitHub with `gh auth login` only if using GitHub publication. Start Ollama separately for local requests. The offline example below needs no provider.
 
+## Start the local workspace
+
+1. Run `python3 -m agent_harness doctor`. The Codex check discovers the supported native executable behind a standard npm installation and verifies the sandbox handshake and file-backed ChatGPT sign-in. If sign-in is missing, run `codex -c 'cli_auth_credentials_store="file"' login` and repeat the check. No model call is needed for discovery. Optional Ollama status shows the expected installed local models.
+2. Run `python3 -m agent_harness start`. Open the one-time loopback URL from the private link file whose path the command prints. Keep the launcher running. To stop it, use Ctrl-C. It shuts down the coordinators it started and leaves independently started coordinators running.
+3. In the dashboard, create a project at an unused absolute path or register an existing repository. Open the project and describe the change. For a first test, enter **Build a Python expense tracker that supports adding expenses, listing expenses, calculating totals, persistent storage and unit tests.** Auto mode can propose new paths for Full requests.
+4. Review the packet and authorize the Codex call. Review the model's exact edits and approve the plan. The harness builds and validates the candidate. Review the diff and approve the commit to the displayed local `harness/…` branch. The checked-out source branch is preserved. A request interrupted before completion appears under **Recent requests** when its project is reopened.
+
+The normal runtime uses the Python standard library and system tools. For a write-capable project, use the Linux prerequisites above and a Git base with a tracked `validate.py`. New projects receive a validator that compiles Python and discovers unit tests. The automatic release profile is more restrictive than local sandbox validation. [Security policy](docs/security-policy.md)
+
+For a terminal walkthrough, use `python3 -m agent_harness --project NAME work 'Describe the change'` while that project's coordinator is running. Use `work --resume REQUEST` if interrupted. Interactive work asks for the same approvals as the browser. Existing automation retains JSON on redirected output. Add `--json` before the command to request JSON explicitly.
+
 ## Run the offline slice
 
 Use Linux x86-64 or arm64 with Python 3.11 or later, SQLite WAL support and kernel support for `openat2`. From the repository root, run the module directly. Its runtime uses the Python standard library and the Linux system interface.
@@ -67,7 +78,7 @@ Run the development gates from the repository root after installing the [pinned 
 
 A model receives the UTF-8 packet you supply, up to 2,048 bytes. Review the exact packet before approving its digest. The coordinator never assembles repository files into a packet in this slice.
 
-For a local extractive incident summary, start a coordinator normally with the two documented Ollama models already available on loopback. For cloud planning, pass `--codex-bin PATH` with the native Codex CLI **0.174.0** executable and `--codex-auth-file PATH` with its private, official file-backed sign-in. The harness mounts only that credential file read-only into the provider. Complete sign-in renewal through Codex if the provider reports an authentication failure.
+For a local extractive incident summary, start a coordinator normally with the two documented Ollama models already available on loopback. For cloud planning, use `serve --auto-codex` to discover the verified Codex CLI **0.174.0** and its private official file-backed sign-in. Use `--codex-bin PATH` or `--codex-auth-file PATH` to override either default. A plain `serve` remains offline unless you opt in to discovery or pass an explicit Codex override. The harness mounts only that credential file read-only into the provider. Complete sign-in renewal through Codex if the provider reports an authentication failure.
 
 ```bash
 python3 -m agent_harness --project demo model-submit request ollama /path/to/packet.txt
@@ -93,7 +104,7 @@ Register an existing repository with a committed `validate.py`, or use `init-pro
 2. Review the returned summary and exact edits. Use `model-accept plan VERSION RESULT_DIGEST` and `engineering-draft work plan`. Review the generated DAG, then run `workflow-approve work VERSION DIGEST` and `workflow-run work NEW_VERSION`.
 3. Create an unchecked destination branch from the approved base and use the integration commands below. The combined validation receipt and owner approval authorize advancing that exact destination ref. For a follow-up, check out the new branch and submit a new request against it.
 
-Mode is chosen per request. Auto uses signal from the goal and scoped files. Fast allows one edit, Standard allows related edits, and Full can add files explicitly named with `--paths`. Override with `--execution fast|standard|full`. For a new project, try `--execution full --indexing skip --paths app.py,tests/test_app.py`. The starter validation entry compiles Python and discovers tests in `tests/`. Review the test assertions before approval. Multi-file generated plans defer execution tests to the combined integration tree, where interdependent changes can be tested together. The current contract supports up to six source or documentation edits per plan and bounded text replacements. It does not install dependencies or build arbitrary application stacks.
+Mode is chosen per request. Auto uses signal from the goal and scoped files. Fast allows one edit, Standard allows related edits, and Full guided requests can propose new paths for human review. Use `--paths` to limit the scope explicitly. Override with `--execution fast|standard|full`. For a new project, try `--execution full --indexing skip --paths app.py,tests/test_app.py`. The starter validation entry compiles Python and discovers tests in `tests/`. Review the test assertions before approval. Multi-file generated plans defer execution tests to the combined integration tree, where interdependent changes can be tested together. The current contract supports up to six source or documentation edits per plan and bounded text replacements. It does not install dependencies or build arbitrary application stacks.
 
 Use `--selection review` to see the shortlist and routing reason before authorizing the proposal. Reissue an unapproved proposal with a new ID and `--agents backend,documentation` to adjust the scope. `--selection manual` requires explicit edit roles. Security, review and testing obligations apply in every mode. `--indexing full` refreshes the persistent graph. `--indexing skip` reads only bounded committed source excerpts and leaves the persistent index alone. Auto skips for Fast and reuses existing graphs for broader requests where applicable. Name target paths when retrieval is ambiguous.
 
@@ -102,6 +113,8 @@ Routing itself normally consumes no tokens. For ambiguous requests, configure `r
 ### Configure roles and memory
 
 Use `role-configure project codex 24000` for a project default and `role-configure planning codex 12000` for an override. The budgets cover one or two reservations per request, at 12,000 tokens for Codex and 5,000 for Ollama. Provider receipts settle actual usage. Missing receipts retain the reservation. A budget is a local admission and acceptance limit.
+
+For Codex model settings, use `role-model ROLE --model MODEL --effort EFFORT`. The available identifiers and effort values come from `doctor`. Precedence runs from the built-in defaults through the launcher environment (`AGENT_HARNESS_CODEX_MODEL`, `AGENT_HARNESS_CODEX_EFFORT`), project profile, role profile and explicit request options. The profile can also set context and output byte bounds, timeout, and one or two attempts. In a guided request the planning profile generates the edits, and the assigned specialist workflow nodes execute deterministic operations. Use `model-role-submit` for separately tagged AI tasks. The supported local adapter keeps the verified Qwen models fixed. All model configurations retain the same sandbox and egress policy.
 
 Use `model-role-submit ID ROLE PACKET_FILE` to select the effective route for a named role. Add `--memory NOTE` to include an entry explicitly in the packet. Set or inspect notes with `role-memory-set ROLE NOTE TEXT` and `role-memory-show ROLE NOTE`. An empty value deletes a note. Notes are local to the project and role, with no automatic sharing. Review any selected note before approving cloud disclosure. The engineering workflow requires Codex's structured output. The Ollama route remains available for local summaries.
 
@@ -179,7 +192,7 @@ Use `release-check INTEGRATION_ID --signing-key PATH/issuer.key` to assess a val
 
 Read the [requirements and provider evidence](docs/requirements.md), [runtime design](docs/architecture.md), [threat model](docs/threat-model.md) and [delivery gates](docs/roadmap.md). The [storage and scheduling decision](docs/adr/0001-local-execution.md) records migration triggers. [Engineering rules](AGENTS.md) apply to future work.
 
-The [Stage 1 engineering audit](docs/stage1-audit.md) records benchmark methods, security evidence and outstanding limitations. The [session checkpoint](docs/checkpoint.md) records milestone validation and recovery steps.
+The [Stage 1 engineering audit](docs/stage1-audit.md) records the planning baseline. The [stabilization report](docs/stabilization.md) records guided workflow acceptance, provider evidence and remaining limitations. The [session checkpoint](docs/checkpoint.md) records milestone validation and recovery steps.
 
 ## Publishing milestones
 

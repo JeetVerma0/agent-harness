@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TypedDict, cast
 
 from .codex_provider import MODEL, TURN_BUDGET, CloudResult, CodexConfig, ProviderStopped, codex
+from .model_options import Generation, validate
 from .ollama_provider import CHAT, EMBED, local_route, local_summary
 from .sensitive import SECRET
 from .store import APPROVAL_SECONDS
@@ -101,11 +102,24 @@ class ModelJobs:
         result = json.loads(job.result) if job.result else None
         if isinstance(result, dict) and "embedding" in result:
             result["embedding_dimensions"] = len(result.pop("embedding"))
+        generation = self.generation(job.id)
+        confirmation = self.db.execute(
+            "SELECT provider_config FROM model_attempt WHERE job=? ORDER BY number DESC LIMIT 1",
+            (job.id,),
+        ).fetchone()
         return {
             "id": job.id,
             "version": job.version,
             "status": job.status,
             "route": job.route,
+            "model": json.loads(confirmation[0])
+            if confirmation and confirmation[0]
+            else {
+                "requested": generation.model if job.route == "codex" else CHAT,
+                "effort_requested": generation.effort or None,
+                "resolved": None,
+                "confirmed": False,
+            },
             "role": role.role if role else None,
             "token_budget": role.tokens if role else None,
             "routing": json.loads(role.scope) if role and role.scope else None,
@@ -151,6 +165,12 @@ class ModelJobs:
         ).fetchone()
         return RoleRequest(*row) if row is not None else None
 
+    def generation(self, key: str) -> Generation:
+        role = self.role(key)
+        scope = json.loads(role.scope) if role and role.scope else None
+        options = scope.get("generation") if isinstance(scope, dict) else None
+        return validate(Generation(**options)) if isinstance(options, dict) else Generation()
+
     def submit(self, key: str, route: str, packet: str, role: RoleRequest | None = None) -> Job:
         if (
             route not in {"codex", "ollama"}
@@ -187,7 +207,7 @@ class ModelJobs:
             or job.status not in {"proposed", "paused", "cancelled", "approved"}
         ):
             raise Denied("stale model approval or packet")
-        if len(self.attempts(key)) >= MAX_ATTEMPTS:
+        if len(self.attempts(key)) >= self.generation(key).attempts:
             raise Denied("model request has exhausted its attempt budget")
         if job.route == "codex" and self.config is None:
             raise Denied("Codex is not configured for this coordinator")
@@ -217,7 +237,7 @@ class ModelJobs:
             raise Denied("current model packet approval required")
         scan(job.packet)
         history = self.attempts(key)
-        if len(history) >= MAX_ATTEMPTS:
+        if len(history) >= self.generation(key).attempts:
             raise Denied("model request has exhausted its attempt budget")
         reserve = TURN_BUDGET if job.route == "codex" else LOCAL_BUDGET
         budget = role.tokens if role is not None else MAX_ATTEMPTS * reserve
@@ -250,6 +270,7 @@ class ModelJobs:
         used_input = cached = used_output = None
         error = None
         undelivered = False
+        local_confirmation = None
         try:
             if job.route == "codex":
                 cloud = await self.cloud(job, number, thread, stop)
@@ -271,6 +292,9 @@ class ModelJobs:
                     local = await asyncio.to_thread(local_summary, job.packet)
                     used_input, used_output = local["input"], local["output"]
                     model_result = local
+                local_confirmation = json.dumps(
+                    {"requested": CHAT, "resolved": CHAT, "confirmed": True}
+                )
             scan(json.dumps(model_result))
             if (
                 used_input is not None
@@ -289,8 +313,10 @@ class ModelJobs:
             error = str(reason)
         except Denied as reason:
             error = str(reason)
-        except (OSError, ValueError, TimeoutError):
-            error = "provider unavailable or response deadline exceeded"
+        except TimeoutError:
+            error = "provider timed out; review accounting before authorizing a retry"
+        except (OSError, ValueError):
+            error = "provider transport or response failed; check doctor before retrying"
         charged = (
             used_input + used_output
             if used_input is not None and used_output is not None
@@ -300,13 +326,14 @@ class ModelJobs:
         with self.db:
             self.db.execute(
                 "UPDATE model_attempt SET charged = ?, input = ?, cached = ?, output = ?, latency_ms = ? "
-                "WHERE job = ? AND number = ?",
+                ", provider_config=COALESCE(?,provider_config) WHERE job = ? AND number = ?",
                 (
                     charged,
                     used_input,
                     cached,
                     used_output,
                     (time.monotonic_ns() - started) // 1_000_000,
+                    local_confirmation,
                     job.id,
                     number,
                 ),
@@ -327,19 +354,30 @@ class ModelJobs:
         dispatched = False
         try:
             self.config.check()
+            options = self.generation(job.id)
             runtime = self.directory / ("codex-" + hashlib.sha256(job.id.encode()).hexdigest()[:24])
-            async with asyncio.timeout(90), codex(self.config, runtime) as app:
+            async with asyncio.timeout(options.timeout), codex(self.config, runtime) as app:
                 await app.initialize()
+                if options.model != MODEL or options.effort:
+                    available = await app.catalog()
+                    if options.model not in available or (
+                        options.effort and options.effort not in available[options.model]
+                    ):
+                        raise Denied(
+                            "Requested Codex model or effort is unavailable; check doctor and prepare a new request"
+                        )
                 try:
-                    identifier = await app.thread(thread)
+                    identifier = await app.thread(
+                        thread, model=options.model, effort=options.effort
+                    )
                 except ProviderStopped as error:
                     if thread is None or str(error) != "provider thread missing":
                         raise
-                    identifier = await app.thread(None)
+                    identifier = await app.thread(None, model=options.model, effort=options.effort)
                 with self.db:
                     self.db.execute(
-                        "UPDATE model_attempt SET thread = ? WHERE job = ? AND number = ?",
-                        (identifier, job.id, number),
+                        "UPDATE model_attempt SET thread = ?, provider_config=? WHERE job = ? AND number = ?",
+                        (identifier, json.dumps(app.model_confirmation), job.id, number),
                     )
                 if stop.is_set():
                     raise ProviderStopped("provider turn interrupted")
@@ -353,11 +391,19 @@ class ModelJobs:
 
                 dispatched = True
                 role = self.role(job.id)
-                if role is not None and role.scope:
+                scope = json.loads(role.scope) if role and role.scope else None
+                if isinstance(scope, list) or (isinstance(scope, dict) and "branch" in scope):
                     return await app.plan(
-                        identifier, job.packet, turn_started, stop, engineering=True
+                        identifier,
+                        job.packet,
+                        turn_started,
+                        stop,
+                        engineering=True,
+                        output_bytes=options.output_bytes,
                     )
-                return await app.plan(identifier, job.packet, turn_started, stop)
+                return await app.plan(
+                    identifier, job.packet, turn_started, stop, output_bytes=options.output_bytes
+                )
         except (Denied, OSError, TimeoutError) as error:
             if dispatched:
                 raise
@@ -366,7 +412,7 @@ class ModelJobs:
                 if isinstance(error, Denied)
                 else ("Codex could not start its sandbox session; check doctor before retrying")
             )
-            raise ProviderStopped(message, undelivered=True) from error
+            raise ProviderStopped(f"Before model dispatch: {message}", undelivered=True) from error
 
     def accept(self, key: str, version: int, digest: str) -> Job:
         job = self.job(key)

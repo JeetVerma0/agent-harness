@@ -106,7 +106,10 @@ async function refresh() {
   if (current !== generation) return;
   knownRoles = roles;
   if (el("model-role").options.length === 1) {
-    for (const role of Object.keys(roles)) el("model-role").add(new Option(role, role));
+    for (const role of Object.keys(roles)) {
+      el("model-role").add(new Option(role, role));
+      el("profile-role").add(new Option(role, role));
+    }
   }
   list("git", data.history.map((row) => `${row.commit.slice(0, 10)} ${row.subject}`));
   monitoring(data);
@@ -148,6 +151,146 @@ async function refresh() {
   status.textContent = `Connected to ${project.value}`;
 }
 
+let management = false;
+let activeWork = null;
+let workBusy = false;
+const workActions = {
+  packet: ["work-send", "model", "digest", "Authorize Codex request"],
+  "model-paused": ["work-send", "model", "digest", "Authorize model retry"],
+  plan: ["work-build", "model", "result_digest", "Approve plan and build"],
+  "resume-build": ["work-build", "workflow", "digest", "Resume approved scope"],
+  validate: ["work-validate", null, null, "Validate changes"],
+  integrate: ["work-integrate", "integration", "digest", "Approve and commit"]
+};
+const phaseNames = {
+  packet: "Review the exact packet before sending it to Codex.",
+  plan: "Review the proposed edits and file scope before starting the workflow.",
+  "model-running": "Codex is preparing the plan.",
+  "model-paused": "The model request paused. A retry needs approval and budget.",
+  building: "Applying the reviewed workflow in isolated worktrees.",
+  "resume-build": "The workflow can resume within its existing scope.",
+  validate: "The candidate is ready for combined sandbox validation.",
+  validating: "The sandbox is validating the combined candidate.",
+  integrate: "Review the validated diff. Approval creates a commit on the destination branch.",
+  committing: "Git integration is in progress.",
+  done: "The validated commit was created.",
+  blocked: "Execution stopped. Check the failure before preparing another request."
+};
+
+function renderWork(view) {
+  activeWork = view.id;
+  const model = view.model;
+  const routing = model.routing;
+  const usage = view.usage;
+  const plan = model.result;
+  const failure = view.integration?.error || model.error;
+  el("work-state").textContent = [
+    view.description, phaseNames[view.phase], `${routing.mode} · ${routing.reason}`,
+    `Destination ${view.destination}`, view.integration?.commit_oid, failure
+  ].filter(Boolean).join(" · ");
+  el("work-usage").textContent =
+    `Reported: ${usage.input} input / ${usage.output} output · ${usage.reserved} reserved · ${usage.conservative} charged for unknown usage · ${usage.remaining} budget remaining`;
+  const receipt = view.integration?.receipt;
+  const choice = model.model || {};
+  const confirmation = choice.confirmed ? `confirmed ${choice.resolved}${choice.effort_resolved ? ` / ${choice.effort_resolved}` : ""}` : "effective model unverified";
+  let detail = "";
+  if (["packet", "model-paused"].includes(view.phase)) detail = model.packet;
+  if (view.phase === "plan") {
+    const edits = plan.steps.map((raw) => {
+      try {
+        const edit = JSON.parse(raw);
+        return `${edit.path}\n${edit.before || "[new file]"}\n→\n${edit.after}`;
+      } catch {
+        return raw;
+      }
+    });
+    detail = [plan.summary, ...edits].join("\n\n");
+  }
+  if (view.diff) detail = view.diff;
+  el("packet").hidden = !detail;
+  el("packet").textContent = detail;
+  const taskStatus = Object.fromEntries((view.workflow?.nodes || []).map((node) => [node.id, node.status]));
+  list("work-nodes", [
+    `AI planning · ${model.route} · requested ${choice.requested || "configured Codex model"}${choice.effort_requested ? ` / ${choice.effort_requested}` : ""} · ${confirmation} · ${model.status}`,
+    ...(view.workflow?.manifest.nodes || []).map((node) =>
+      `${node.id} · ${node.role} · deterministic · ${taskStatus[node.id]}${node.dependencies.length ? ` ← ${node.dependencies.join(", ")}` : ""}`),
+    ...(receipt ? [`Combined sandbox validation · ${receipt.passed ? "passed" : "failed"}`] : [])
+  ]);
+  const action = workActions[view.phase];
+  const control = action ? button(action[3], () => advance(view)) : null;
+  if (control) control.disabled = workBusy;
+  el("work-actions").replaceChildren(...(control ? [control] : []));
+}
+
+async function advance(view) {
+  if (workBusy) return;
+  const current = generation;
+  const [operation, section, binding] = workActions[view.phase];
+  const fields = {id: view.id};
+  if (section) Object.assign(fields, {version: view[section].version, digest: view[section][binding]});
+  workBusy = true;
+  el("work-state").textContent = "Working… You can return to this request from Recent requests.";
+  try {
+    let next = await rpc(operation, fields);
+    if (current !== generation) return;
+    if (next.phase === "validate" && operation === "work-build") {
+      el("work-state").textContent = "Validating the combined candidate…";
+      next = await rpc("work-validate", {id: view.id});
+    }
+    if (current === generation) renderWork(next);
+  } catch (error) {
+    if (current === generation) status.textContent = error.message;
+  } finally {
+    workBusy = false;
+    if (current === generation) {
+      const controls = el("work-actions").querySelectorAll("button");
+      for (const control of controls) control.disabled = false;
+      await recent();
+    }
+  }
+}
+
+async function recent() {
+  const selected = project.value;
+  const items = await rpc("work-list");
+  if (project.value !== selected) return;
+  el("recent-work").replaceChildren(...items.map((item) =>
+    button(item.description, async () => {
+      const view = await rpc("work-show", {id: item.id});
+      if (project.value === selected) renderWork(view);
+    })));
+}
+
+async function selectProject() {
+  if (!project.value) return;
+  ++generation;
+  el("prepare-request").disabled = true;
+  if (management) await rpc("project-open");
+  activeWork = null;
+  el("work-state").textContent = "Describe a request or open a recent one.";
+  el("work-actions").replaceChildren();
+  el("work-usage").textContent = "";
+  el("packet").hidden = true;
+  list("work-nodes", []);
+  const info = await rpc("project-info");
+  el("project-info").textContent = `${info.repository || project.value} · branch ${info.branch || "unavailable"} · ${info.codex ? "Codex detected" : "Codex unavailable — run doctor"}`;
+  el("prepare-request").disabled = !info.codex;
+  await refresh();
+  await recent();
+}
+
+async function projects(selected) {
+  const response = await fetch("/projects", {cache: "no-store"});
+  if (!response.ok) throw new Error("Open the one-time dashboard launch link.");
+  const data = await response.json();
+  management = data.management;
+  project.replaceChildren(...data.projects.map((name) => new Option(name, name)));
+  if (selected) project.value = selected;
+  project.disabled = el("refresh").disabled = !data.projects.length;
+  el("project-management").hidden = !management;
+  el("project-management").open = !data.projects.length;
+}
+
 async function start() {
   const token = new URLSearchParams(location.hash.slice(1)).get("token");
   if (token) {
@@ -155,52 +298,60 @@ async function start() {
     csrf = (await post("/session", {token})).csrf;
     sessionStorage.setItem("ah_csrf", csrf);
   }
-  const response = await fetch("/projects", {cache: "no-store"});
-  if (!response.ok) throw new Error("Open the one-time launch link from the coordinator terminal.");
-  const {projects} = await response.json();
-  project.replaceChildren(...projects.map((name) => new Option(name, name)));
-  if (!projects.length) {
-    status.textContent = "No running project coordinators.";
-    return;
+  await projects();
+  function perform(operation) {
+    return (...args) => operation(...args).catch((error) => { status.textContent = error.message; });
   }
-  project.disabled = el("refresh").disabled = false;
-  project.addEventListener("change", () => {
-    reviewed = null;
-    el("detail").textContent = "";
-    list("workflow-dependencies", []);
-    el("packet").textContent = "";
-    refresh().catch((error) => { status.textContent = error.message; });
-  });
-  el("refresh").addEventListener("click", () => refresh().catch((error) => {
-    status.textContent = error.message;
+  project.addEventListener("change", perform(selectProject));
+  el("refresh").addEventListener("click", perform(async () => { await refresh(); await recent(); }));
+  el("more").addEventListener("click", perform(graph));
+  el("project-form").addEventListener("submit", perform(async (event) => {
+    event.preventDefault();
+    const form = Object.fromEntries(new FormData(event.currentTarget));
+    await post("/rpc", {project: form.project, request: {op: form.op, path: form.path}});
+    await projects(form.project);
+    el("project-management").open = false;
+    await selectProject();
   }));
-  el("more").addEventListener("click", () => graph().catch((error) => {
-    status.textContent = error.message;
+  el("engineering").addEventListener("submit", perform(async (event) => {
+    event.preventDefault();
+    const current = generation;
+    const form = Object.fromEntries(new FormData(event.currentTarget));
+    el("prepare-request").disabled = true;
+    try {
+      renderWork(await rpc("work-propose", form));
+      await recent();
+    } finally {
+      if (current === generation) el("prepare-request").disabled = false;
+    }
   }));
-  for (const [formId, operation] of [["engineering", "engineering-propose"], ["provider", "role-configure"]]) {
-    const form = el(formId);
-    form.addEventListener("submit", async (event) => {
-      event.preventDefault();
-      const current = generation;
-      const values = Object.fromEntries(new FormData(form));
-      if (formId === "provider") values.tokens = Number(values.tokens);
-      try {
-        const result = await rpc(operation, values);
-        if (current !== generation) return;
-        if (formId === "engineering") el("packet").textContent = JSON.stringify(result, null, 2);
-        else await refresh();
-      } catch (error) {
-        if (current === generation) status.textContent = error.message;
-      }
-    });
-  }
-  await refresh();
+  el("provider").addEventListener("submit", perform(async (event) => {
+    event.preventDefault();
+    const values = Object.fromEntries(new FormData(event.currentTarget));
+    values.tokens = Number(values.tokens);
+    await rpc("role-configure", values);
+    await refresh();
+  }));
+  el("model-profile").addEventListener("submit", perform(async (event) => {
+    event.preventDefault();
+    const values = Object.fromEntries(new FormData(event.currentTarget));
+    if (!values.model) delete values.model;
+    if (!values.effort) delete values.effort;
+    await rpc("role-model", values);
+    status.textContent = "Model settings saved for future requests.";
+  }));
+  if (project.value) await selectProject();
+  else status.textContent = management ? "Create a project or register an existing repository." : "No running project coordinators.";
   async function poll() {
     const current = generation;
     if (project.value && !document.hidden) {
       try {
         const data = await rpc("dashboard-overview");
         if (current === generation) monitoring(data);
+        if (activeWork && workBusy) {
+          const view = await rpc("work-show", {id: activeWork});
+          if (current === generation && workBusy && /running|building|validating|committing/.test(view.phase)) renderWork(view);
+        }
       } catch (error) {
         if (current === generation) status.textContent = error.message;
       }

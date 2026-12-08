@@ -98,7 +98,7 @@ class LocalChangeAcceptance(GitFixture):
                 "INSERT INTO event(task, version, status, timestamp) VALUES ('old', 1, 'pending', 1)"
             )
         with closing(open_db(legacy)) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 8)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
             self.assertEqual(
                 db.execute("SELECT status FROM task WHERE id = 'old'").fetchone()[0], "pending"
             )
@@ -245,7 +245,8 @@ import time
 
 assert not Path({str(canary)!r}).exists()
 assert not Path("/workspace/.git").exists()
-assert set(os.environ) <= {{"LC_CTYPE"}}
+assert set(os.environ) <= {{"LC_CTYPE", "HOME"}}
+assert os.environ["HOME"] == "/tmp"
 assert len(os.sched_getaffinity(0)) <= 4
 try:
     os.sched_setaffinity(0, set(range(20)))

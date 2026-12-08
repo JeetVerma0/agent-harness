@@ -194,6 +194,7 @@ def start(token: str, snapshot: Path, permit: Path, *, dependency: bool = False)
         "--",
         "/usr/bin/env",
         "-i",
+        "HOME=/tmp",
         "/usr/bin/python3",
         "-I",
         "-B",

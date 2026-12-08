@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import grp
 import json
 import os
 import platform
+import pwd
 import shutil
 import signal
 import stat
@@ -155,6 +157,15 @@ class CodexConfig:
                 or command.st_mode & 0o002
             ):
                 raise Denied("Codex executable must be trusted and owner-controlled")
+            if command.st_mode & 0o020:
+                owner = pwd.getpwuid(os.getuid()).pw_name
+                group = grp.getgrgid(command.st_gid)
+                if (
+                    command.st_uid != os.getuid()
+                    or group.gr_name != owner
+                    or set(group.gr_mem) - {owner}
+                ):
+                    raise Denied("Codex executable is writable by a shared group")
             result = subprocess.run(
                 [str(self.binary), "--version"],
                 cwd="/",
@@ -300,18 +311,21 @@ async def diagnose(config: CodexConfig) -> dict[str, object]:
         async with asyncio.timeout(12), codex(config, Path(directory)) as app:
             await app.initialize()
             await app.verify_account()
+            catalog = await app.catalog()
             return {
                 "status": "ready",
                 "version": VERSION,
                 "default_model": MODEL,
                 "authentication": "file-backed ChatGPT account detected",
                 "sandbox_handshake": True,
+                "models": catalog,
             }
 
 
 class AppServer:
     def __init__(self, process: asyncio.subprocess.Process) -> None:
         self.process = process
+        self.model_confirmation: dict[str, object] = {}
         self.sequence = 0
         self.pending: list[dict[str, Any]] = []
 
@@ -373,10 +387,29 @@ class AppServer:
                 "Codex ChatGPT file sign-in is unavailable; run codex login then doctor"
             )
 
-    async def thread(self, previous: str | None) -> str:
+    async def catalog(self) -> dict[str, list[str]]:
+        result = await self.call("model/list", {"limit": 50, "includeHidden": False})
+        data = result.get("data")
+        if not isinstance(data, list):
+            raise ProviderStopped("Codex did not return a usable model catalog")
+        catalog: dict[str, list[str]] = {}
+        for entry in data:
+            if not isinstance(entry, dict) or not isinstance(entry.get("model"), str):
+                continue
+            efforts = entry.get("supportedReasoningEfforts")
+            if not isinstance(efforts, list):
+                continue
+            catalog[entry["model"]] = [
+                item["reasoningEffort"]
+                for item in efforts
+                if isinstance(item, dict) and isinstance(item.get("reasoningEffort"), str)
+            ]
+        return catalog
+
+    async def thread(self, previous: str | None, *, model: str = MODEL, effort: str = "") -> str:
         params: dict[str, object] = {
             "cwd": WORK,
-            "model": MODEL,
+            "model": model,
             "approvalPolicy": "never",
             "sandbox": "read-only",
             "baseInstructions": (
@@ -384,16 +417,28 @@ class AppServer:
                 "Return only the JSON plan. Do not invoke tools or request access."
             ),
         }
+        if effort:
+            params["config"] = {"model_reasoning_effort": effort}
         if previous is not None:
             params.update({"threadId": previous, "excludeTurns": True})
         result = await self.call("thread/resume" if previous else "thread/start", params)
         if (
             result.get("instructionSources") != []
             or result.get("approvalPolicy") != "never"
-            or result.get("model") != MODEL
+            or result.get("model") != model
             or result.get("sandbox") != {"type": "readOnly", "networkAccess": False}
         ):
             raise ProviderStopped("provider returned an unexpected permission policy")
+        effective = result.get("reasoningEffort")
+        if effort and effective != effort:
+            raise ProviderStopped("Codex did not confirm the requested reasoning effort")
+        self.model_confirmation = {
+            "requested": model,
+            "resolved": model,
+            "effort_requested": effort or None,
+            "effort_resolved": effective if isinstance(effective, str) else None,
+            "confirmed": True,
+        }
         thread = result.get("thread")
         key = thread.get("id") if isinstance(thread, dict) else None
         if not isinstance(key, str) or not key or (previous is not None and previous != key):
@@ -408,6 +453,7 @@ class AppServer:
         cancel: asyncio.Event,
         *,
         engineering: bool = False,
+        output_bytes: int = 16_384,
     ) -> CloudResult:
         result = await self.call(
             "turn/start",
@@ -443,7 +489,11 @@ class AppServer:
                     raise ProviderStopped(failure or error_class(final.get("error")))
                 if cancel.is_set():
                     raise ProviderStopped("provider turn interrupted")
-                return {"plan": parse_plan(text, engineering=engineering), "usage": usage}
+                try:
+                    result_plan = parse_plan(text, engineering=engineering)
+                except ProviderStopped as error:
+                    raise ProviderStopped(str(error), usage) from error
+                return {"plan": result_plan, "usage": usage}
             if params.get("turnId") != turn:
                 continue
             if method in {"item/started", "item/completed"}:
@@ -457,7 +507,7 @@ class AppServer:
                 if method == "item/completed" and item.get("type") == "agentMessage":
                     value = item.get("text")
                     if not isinstance(value, str) or len(value.encode()) > (
-                        16_384 if engineering else 4096
+                        output_bytes if engineering else min(output_bytes, 4096)
                     ):
                         raise ProviderStopped("provider output exceeded the packet bound")
                     text = value
