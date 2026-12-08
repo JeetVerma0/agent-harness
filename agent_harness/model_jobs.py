@@ -249,6 +249,7 @@ class ModelJobs:
         model_result: object = None
         used_input = cached = used_output = None
         error = None
+        undelivered = False
         try:
             if job.route == "codex":
                 cloud = await self.cloud(job, number, thread, stop)
@@ -278,6 +279,7 @@ class ModelJobs:
             ):
                 raise Denied("provider exceeded the reserved token budget")
         except ProviderStopped as reason:
+            undelivered = reason.undelivered
             if reason.usage is not None:
                 used_input, cached, used_output = (
                     reason.usage["input"],
@@ -292,7 +294,7 @@ class ModelJobs:
         charged = (
             used_input + used_output
             if used_input is not None and used_output is not None
-            else reserve
+            else (0 if undelivered else reserve)
         )
         current = self.job(job.id)
         with self.db:
@@ -322,35 +324,49 @@ class ModelJobs:
     ) -> CloudResult:
         if self.config is None:
             raise Denied("Codex is not configured for this coordinator")
-        self.config.check()
-        runtime = self.directory / ("codex-" + hashlib.sha256(job.id.encode()).hexdigest()[:24])
-        async with asyncio.timeout(90), codex(self.config, runtime) as app:
-            await app.initialize()
-            try:
-                identifier = await app.thread(thread)
-            except ProviderStopped as error:
-                if thread is None or str(error) != "provider thread missing":
-                    raise
-                identifier = await app.thread(None)
-            with self.db:
-                self.db.execute(
-                    "UPDATE model_attempt SET thread = ? WHERE job = ? AND number = ?",
-                    (identifier, job.id, number),
-                )
-            if stop.is_set():
-                raise ProviderStopped("provider turn interrupted")
-
-            def turn_started(turn: str) -> None:
+        dispatched = False
+        try:
+            self.config.check()
+            runtime = self.directory / ("codex-" + hashlib.sha256(job.id.encode()).hexdigest()[:24])
+            async with asyncio.timeout(90), codex(self.config, runtime) as app:
+                await app.initialize()
+                try:
+                    identifier = await app.thread(thread)
+                except ProviderStopped as error:
+                    if thread is None or str(error) != "provider thread missing":
+                        raise
+                    identifier = await app.thread(None)
                 with self.db:
                     self.db.execute(
-                        "UPDATE model_attempt SET turn = ? WHERE job = ? AND number = ?",
-                        (turn, job.id, number),
+                        "UPDATE model_attempt SET thread = ? WHERE job = ? AND number = ?",
+                        (identifier, job.id, number),
                     )
+                if stop.is_set():
+                    raise ProviderStopped("provider turn interrupted")
 
-            role = self.role(job.id)
-            if role is not None and role.scope:
-                return await app.plan(identifier, job.packet, turn_started, stop, engineering=True)
-            return await app.plan(identifier, job.packet, turn_started, stop)
+                def turn_started(turn: str) -> None:
+                    with self.db:
+                        self.db.execute(
+                            "UPDATE model_attempt SET turn = ? WHERE job = ? AND number = ?",
+                            (turn, job.id, number),
+                        )
+
+                dispatched = True
+                role = self.role(job.id)
+                if role is not None and role.scope:
+                    return await app.plan(
+                        identifier, job.packet, turn_started, stop, engineering=True
+                    )
+                return await app.plan(identifier, job.packet, turn_started, stop)
+        except (Denied, OSError, TimeoutError) as error:
+            if dispatched:
+                raise
+            message = (
+                str(error)
+                if isinstance(error, Denied)
+                else ("Codex could not start its sandbox session; check doctor before retrying")
+            )
+            raise ProviderStopped(message, undelivered=True) from error
 
     def accept(self, key: str, version: int, digest: str) -> Job:
         job = self.job(key)

@@ -14,7 +14,13 @@ from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import patch
 
 from agent_harness import model_jobs, ollama_provider
-from agent_harness.codex_provider import AppServer, CodexConfig, ProviderStopped, parse_plan
+from agent_harness.codex_provider import (
+    AppServer,
+    CodexConfig,
+    ProviderStopped,
+    native_executable,
+    parse_plan,
+)
 from agent_harness.model_egress import relay
 from agent_harness.model_jobs import ModelJobs
 from agent_harness.store import open_db
@@ -91,6 +97,30 @@ async def fake_app(scenario: str) -> AsyncIterator[AppServer]:
 
 
 class ProviderTests(IsolatedAsyncioTestCase):
+    def test_npm_wrapper_resolves_to_native_package_without_executing_wrapper(self) -> None:
+        with TemporaryDirectory() as directory, patch("platform.machine", return_value="x86_64"):
+            root = Path(directory)
+            package = root / "node_modules/@openai/codex"
+            wrapper = package / "bin/codex.js"
+            wrapper.parent.mkdir(parents=True)
+            (package / "package.json").write_text('{"name":"@openai/codex"}')
+            wrapper.write_text("throw new Error('never run the wrapper');")
+            native = (
+                root
+                / "node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex"
+            )
+            native.parent.mkdir(parents=True)
+            native.write_bytes(b"\x7fELF")
+            native.chmod(0o700)
+            link = root / "codex"
+            link.symlink_to(wrapper)
+            self.assertEqual(native_executable(link), native)
+            native.unlink()
+            with self.assertRaisesRegex(Denied, "missing native package"):
+                native_executable(link)
+            with self.assertRaisesRegex(Denied, "path does not exist"):
+                native_executable(root / "missing")
+
     async def test_protocol_lifecycle_schema_and_interrupt(self) -> None:
         for scenario, expected in (
             ("quota", "quota"),

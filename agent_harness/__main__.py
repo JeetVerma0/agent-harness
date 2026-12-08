@@ -19,14 +19,15 @@ from typing import TypeAlias, cast
 from . import dependency, engineering
 from .backup import create_backup, restore_backup, revoke_recipient
 from .changes import ChangeEvent, ChangeView, LocalChanges, view
-from .codex_provider import CodexConfig
+from .codex_provider import CodexConfig, diagnose
 from .crypto_policy import keygen
 from .dashboard import serve_dashboard
 from .git_change import git, source_head
 from .github_remote import GithubCLI, RemoteEffects
 from .integration import Integration
 from .model_jobs import JobEvent, ModelJobs
-from .ollama_provider import embed_texts, embedding_identity
+from .ollama_provider import CHAT, EMBED, embed_texts, embedding_identity
+from .ollama_provider import request as ollama_request
 from .release_policy import evaluate as evaluate_release
 from .release_policy import revoke_signer
 from .repository_index import Mode, source_snapshot
@@ -681,7 +682,9 @@ def parser() -> argparse.ArgumentParser:
     cli.add_argument("--state", type=Path, default=Path.home() / ".agent-harness")
     cli.add_argument("--project")
     commands = cli.add_subparsers(dest="command", required=True)
-    commands.add_parser("doctor")
+    diagnostics = commands.add_parser("doctor")
+    diagnostics.add_argument("--codex-bin", type=Path)
+    diagnostics.add_argument("--codex-auth-file", type=Path)
     dashboard = commands.add_parser("dashboard")
     dashboard.add_argument("--port", type=int, default=0)
     dashboard.add_argument("--launch-file", type=Path, required=True)
@@ -690,6 +693,7 @@ def parser() -> argparse.ArgumentParser:
     server = commands.add_parser("serve")
     server.add_argument("--codex-bin", type=Path)
     server.add_argument("--codex-auth-file", type=Path)
+    server.add_argument("--offline", action="store_true")
     server.add_argument("--github")
     commands.add_parser("events").add_argument("--after", type=int, default=0)
     for name in ("submit", "show", "approve", "run", "cancel"):
@@ -829,7 +833,9 @@ def parser() -> argparse.ArgumentParser:
     return cli
 
 
-def doctor(state: Path) -> dict[str, str | bool]:
+def doctor(
+    state: Path, executable: Path | None = None, auth: Path | None = None
+) -> dict[str, object]:
     if state.exists():
         private_directory(state)
     directory = Path(__file__).resolve().parent
@@ -840,6 +846,25 @@ def doctor(state: Path) -> dict[str, str | bool]:
         os.close(fd)
     with socket.socket(socket.AF_UNIX):
         pass
+    try:
+        provider = asyncio.run(diagnose(CodexConfig.discover(executable, auth)))
+    except (Denied, OSError, TimeoutError) as error:
+        provider = {
+            "status": "unavailable",
+            "error": str(error)
+            if isinstance(error, Denied)
+            else "Codex sandbox startup did not complete; check Bubblewrap and installation",
+        }
+    try:
+        # Optional provider health checks must not wait for an inference deadline.
+        models = ollama_request("tags", timeout=2).get("models", [])
+        names = [entry.get("name") for entry in models if isinstance(entry, dict)]
+        local = {
+            "status": "reachable",
+            "supported_models": [name for name in (CHAT, EMBED) if name in names],
+        }
+    except Denied:
+        local = {"status": "unavailable", "error": "Start Ollama on loopback to use local models"}
     return {
         "python": sys.version.split()[0],
         "sqlite": sqlite3.sqlite_version,
@@ -849,6 +874,8 @@ def doctor(state: Path) -> dict[str, str | bool]:
         "state_exists": state.exists(),
         "max_project_name_fits_socket": len(os.fsencode(state / ("p" * 32) / "control.sock"))
         <= 107,
+        "codex": provider,
+        "ollama": local,
     }
 
 
@@ -859,7 +886,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "doctor":
             if args.project is not None:
                 raise Denied("doctor takes no project")
-            print(json.dumps(doctor(args.state.absolute())))
+            print(json.dumps(doctor(args.state.absolute(), args.codex_bin, args.codex_auth_file)))
             return 0
         if args.command == "dashboard":
             if args.project is not None or not 0 <= args.port <= 65535:
@@ -902,13 +929,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 initialize=engineering.initialize if args.command == "init-project" else None,
             )
         elif args.command == "serve":
-            if (args.codex_bin is None) != (args.codex_auth_file is None):
-                raise Denied("configure both the Codex binary and official sign-in file")
-            provider = (
-                CodexConfig(args.codex_bin.resolve(strict=True), args.codex_auth_file.absolute())
-                if args.codex_bin is not None
-                else None
-            )
+            provider = None
+            if not args.offline:
+                try:
+                    provider = CodexConfig.discover(args.codex_bin, args.codex_auth_file)
+                except Denied as error:
+                    if args.codex_bin is not None or args.codex_auth_file is not None:
+                        raise
+                    print(f"Cloud provider unavailable: {error}", file=sys.stderr)
             github = GithubCLI(args.github) if args.github else None
             asyncio.run(serve(directory, provider, github))
         else:

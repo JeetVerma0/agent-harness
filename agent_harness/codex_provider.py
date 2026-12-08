@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import platform
+import shutil
 import signal
 import stat
 import subprocess
@@ -12,6 +14,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, TypedDict, cast
 
 from .model_egress import LOOPBACK_BRIDGE, proxy
@@ -52,9 +55,12 @@ CONFIG: dict[str, str | bool] = {
 class ProviderStopped(Denied):
     """A provider result cannot be accepted under the current policy."""
 
-    def __init__(self, message: str, usage: Usage | None = None) -> None:
+    def __init__(
+        self, message: str, usage: Usage | None = None, *, undelivered: bool = False
+    ) -> None:
         super().__init__(message)
         self.usage = usage
+        self.undelivered = undelivered
 
 
 class Plan(TypedDict):
@@ -102,9 +108,9 @@ def error_class(error: object) -> str:
         key in info + message
         for key in ("ratelimit", "rate limit", "usage limit", "usagelimit", "quota", "429")
     ):
-        return "provider quota or rate limit"
+        return "provider quota or rate limit; wait for the provider before authorizing a retry"
     if any(key in info + message for key in ("unauthorized", "authentication", "401", "refresh")):
-        return "provider sign-in needs attention"
+        return "provider sign-in needs attention; run codex login and check doctor"
     if any(key in message for key in ("not found", "no rollout found", "not persisted")):
         return "provider thread missing"
     return "provider request failed"
@@ -115,19 +121,40 @@ class CodexConfig:
     binary: Path
     auth: Path
 
+    @classmethod
+    def discover(cls, executable: Path | None = None, auth: Path | None = None) -> CodexConfig:
+        entry = executable or shutil.which("codex")
+        if entry is None:
+            raise Denied(
+                "Codex executable not found on PATH; install the verified CLI or set --codex-bin"
+            )
+        binary = native_executable(Path(entry))
+        home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+        config = cls(binary, (auth or home / "auth.json").expanduser().absolute())
+        config.check()
+        return config
+
     def check(self) -> None:
         if Path("/etc/codex/requirements.toml").exists():
             raise Denied("managed Codex policy requires a reviewed provider configuration")
+        if not is_native(self.binary):
+            raise Denied("Codex requires a native Linux executable; run doctor to check discovery")
         try:
             auth = self.auth.lstat()
+        except OSError as error:
+            raise Denied(
+                "Codex file sign-in is unavailable; run codex login with file-backed storage"
+            ) from error
+        if not stat.S_ISREG(auth.st_mode) or auth.st_uid != os.getuid() or auth.st_mode & 0o077:
+            raise Denied("Codex sign-in file must be private and owned by the current user")
+        try:
             command = self.binary.stat()
             if (
-                not stat.S_ISREG(auth.st_mode)
-                or auth.st_uid != os.getuid()
-                or auth.st_mode & 0o077
-                or not stat.S_ISREG(command.st_mode)
+                not stat.S_ISREG(command.st_mode)
+                or command.st_uid not in {0, os.getuid()}
+                or command.st_mode & 0o002
             ):
-                raise Denied("Codex requires a private official credential file and native binary")
+                raise Denied("Codex executable must be trusted and owner-controlled")
             result = subprocess.run(
                 [str(self.binary), "--version"],
                 cwd="/",
@@ -138,9 +165,11 @@ class CodexConfig:
                 check=True,
             )
         except (OSError, subprocess.SubprocessError) as error:
-            raise Denied("Codex executable or sign-in file is unavailable") from error
+            raise Denied(
+                "Codex executable could not start; check architecture and installation"
+            ) from error
         if result.stdout.strip() != VERSION:
-            raise Denied("Codex executable version has no verified tool and egress policy")
+            raise Denied(f"Codex version has no verified sandbox policy; use {VERSION}")
 
     def args(self, runtime: Path, relay_socket: Path) -> list[str]:
         # No source tree, user home, agent configuration, socket directory or
@@ -216,6 +245,70 @@ class CodexConfig:
         return args
 
 
+def is_native(path: Path) -> bool:
+    try:
+        if not stat.S_ISREG(path.stat().st_mode) or not os.access(path, os.X_OK):
+            return False
+        with path.open("rb") as stream:
+            return stream.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def native_executable(entry: Path) -> Path:
+    try:
+        resolved = entry.expanduser().resolve(strict=True)
+    except OSError as error:
+        raise Denied("Codex executable path does not exist; check --codex-bin or PATH") from error
+    if is_native(resolved):
+        return resolved
+    arch = {"x86_64": "x64", "aarch64": "arm64"}.get(platform.machine())
+    package = resolved.parent.parent
+    if (
+        platform.system() == "Linux"
+        and arch
+        and resolved.name == "codex.js"
+        and resolved.parent.name == "bin"
+    ):
+        manifest = package / "package.json"
+        try:
+            with manifest.open("rb") as stream:
+                metadata = json.loads(stream.read(64 * 1024))
+        except (OSError, ValueError):
+            metadata = None
+        if isinstance(metadata, dict) and metadata.get("name") == "@openai/codex":
+            triple = f"{platform.machine()}-unknown-linux-musl"
+            platform_package = Path("@openai") / f"codex-linux-{arch}"
+            roots = [
+                package,
+                *(
+                    parent / "node_modules" / platform_package
+                    for parent in (package, *package.parents)
+                ),
+            ]
+            for root in roots:
+                candidate = root / "vendor" / triple / "bin" / "codex"
+                if is_native(candidate):
+                    return candidate.resolve()
+    raise Denied(
+        "unsupported Codex launcher or missing native package; repair the installation or set --codex-bin"
+    )
+
+
+async def diagnose(config: CodexConfig) -> dict[str, object]:
+    with TemporaryDirectory(prefix="ah-codex-check-") as directory:
+        async with asyncio.timeout(12), codex(config, Path(directory)) as app:
+            await app.initialize()
+            await app.verify_account()
+            return {
+                "status": "ready",
+                "version": VERSION,
+                "default_model": MODEL,
+                "authentication": "file-backed ChatGPT account detected",
+                "sandbox_handshake": True,
+            }
+
+
 class AppServer:
     def __init__(self, process: asyncio.subprocess.Process) -> None:
         self.process = process
@@ -233,7 +326,9 @@ class AppServer:
         assert reader is not None
         raw = await reader.readline()
         if not raw:
-            raise ProviderStopped("provider process disconnected")
+            raise ProviderStopped(
+                "Codex process disconnected; check doctor before authorizing a retry"
+            )
         try:
             message = json.loads(raw)
         except ValueError as error:
@@ -269,6 +364,14 @@ class AppServer:
         if not isinstance(result.get("userAgent"), str):
             raise ProviderStopped("provider initialization was not confirmed")
         await self.send({"method": "initialized", "params": {}})
+
+    async def verify_account(self) -> None:
+        result = await self.call("account/read", {"refreshToken": False})
+        account = result.get("account")
+        if not isinstance(account, dict) or account.get("type") != "chatgpt":
+            raise ProviderStopped(
+                "Codex ChatGPT file sign-in is unavailable; run codex login then doctor"
+            )
 
     async def thread(self, previous: str | None) -> str:
         params: dict[str, object] = {

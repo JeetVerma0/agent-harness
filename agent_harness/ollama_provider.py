@@ -75,8 +75,10 @@ def local_route(packet: str) -> RoutingAdvice:
     }
 
 
-def request(path: str, payload: dict[str, object] | None = None) -> dict[str, Any]:
-    connection = http.client.HTTPConnection("127.0.0.1", 11434, timeout=60)
+def request(
+    path: str, payload: dict[str, object] | None = None, *, timeout: float = 60
+) -> dict[str, Any]:
+    connection = http.client.HTTPConnection("127.0.0.1", 11434, timeout=timeout)
     try:
         connection.request(
             "POST" if payload is not None else "GET",
