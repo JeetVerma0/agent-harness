@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Awaitable, Callable
 from typing import cast
@@ -44,6 +45,8 @@ async def guided_work(
             "digest",
             "Authorize another budgeted model attempt?",
         ),
+        "replan": ("work-replan", "", "", "Prepare a separate architecture packet?"),
+        "repair": ("work-repair", "workflow", "digest", "Authorize one final scoped correction?"),
         "plan": (
             "work-build",
             "model",
@@ -58,9 +61,23 @@ async def guided_work(
             "Commit this validated diff to the shown branch?",
         ),
     }
+    displayed_progress = None
     while True:
         view = cast(dict[str, object], result)
         phase = cast(str, view["phase"])
+        if phase == "building":
+            workflow = cast(dict[str, object], view["workflow"])
+            nodes = cast(list[dict[str, str]], workflow["nodes"])
+            completed = sum(node["status"] == "completed" for node in nodes)
+            if completed != displayed_progress:
+                print(
+                    f"Running approved workflow · {completed}/{len(nodes)} steps complete",
+                    flush=True,
+                )
+                displayed_progress = completed
+            await asyncio.sleep(2)
+            result = await call({"op": "work-show", "id": cast(str, view["id"])})
+            continue
         print(
             printable(
                 f"{project} · {view['description']}\nStage: {phase} · Destination: {view['destination']}"
@@ -75,10 +92,16 @@ async def guided_work(
         if phase in {"packet", "model-paused"}:
             print(printable(model["packet"]))
         if phase == "plan":
-            print(printable(json.dumps(model["result"], indent=2, ensure_ascii=False)))
+            print(
+                printable(
+                    json.dumps(
+                        view.get("envelope") or model["result"], indent=2, ensure_ascii=False
+                    )
+                )
+            )
         if phase == "integrate":
             print(printable(view["diff"]))
-        error = (integration or {}).get("error") or model.get("error")
+        error = (integration or {}).get("error") or view.get("envelope_error") or model.get("error")
         if error:
             print(printable(error))
         if phase == "validate":
@@ -103,12 +126,11 @@ async def guided_work(
         if not approved:
             print(f"Saved. Resume with work --resume {view['id']}")
             return
-        revision = cast(dict[str, str | int], view[section])
-        result = await call(
-            {
-                "op": operation,
-                "id": cast(str, view["id"]),
-                "version": revision["version"],
-                "digest": revision[digest_key],
-            }
-        )
+        payload: dict[str, str | int] = {"op": operation, "id": cast(str, view["id"])}
+        if section:
+            revision = cast(dict[str, str | int], view[section])
+            payload.update(
+                version=revision["version"],
+                digest=cast(str, view.get("approval")) or revision[digest_key],
+            )
+        result = await call(payload)

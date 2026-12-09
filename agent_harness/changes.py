@@ -20,6 +20,8 @@ from .store import APPROVAL_SECONDS
 from .workspace import Denied
 
 POLICY = 1
+FILE_BYTES = 4096
+REVIEWED_FILE_BYTES = 6144
 
 
 @dataclass(frozen=True)
@@ -140,6 +142,7 @@ class LocalChanges:
         replacement: str,
         *,
         fix: dependency.Fix | None = None,
+        reviewed_file_bytes: int = FILE_BYTES,
     ) -> Change:
         change_path(path)
         if path == "validate.py":
@@ -147,7 +150,13 @@ class LocalChanges:
         if (path == dependency.LOCKFILE) != (fix is not None):
             raise Denied("use the scoped dependency repair operation for the release lock")
         data = replacement.encode("utf-8")
-        if not OID.fullmatch(expected) or len(data) > 4096 or b"\0" in data or SECRET.search(data):
+        if (
+            reviewed_file_bytes not in {FILE_BYTES, REVIEWED_FILE_BYTES}
+            or not OID.fullmatch(expected)
+            or len(data) > reviewed_file_bytes
+            or b"\0" in data
+            or SECRET.search(data)
+        ):
             raise Denied("invalid expected blob or replacement payload")
         row = self.db.execute("SELECT 1 FROM local_change WHERE id = ?", (key,)).fetchone()
         if row is None:
@@ -198,11 +207,20 @@ class LocalChanges:
         replacement: str,
         *,
         fix: dependency.Fix | None = None,
+        reviewed_file_bytes: int = FILE_BYTES,
     ) -> Change:
         if key in self.preparing:
             raise Denied("the change is already being prepared")
         with preparation_slot():
-            change = self.prepare_intent(key, branch, path, expected, replacement, fix=fix)
+            change = self.prepare_intent(
+                key,
+                branch,
+                path,
+                expected,
+                replacement,
+                fix=fix,
+                reviewed_file_bytes=reviewed_file_bytes,
+            )
             if change.status != "preparing":
                 return change
             self.preparing.add(key)

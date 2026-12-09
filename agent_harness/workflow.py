@@ -11,8 +11,9 @@ import time
 from dataclasses import dataclass
 from typing import Any, NotRequired, TypedDict, cast
 
-from .changes import LocalChanges
+from .changes import FILE_BYTES, REVIEWED_FILE_BYTES, LocalChanges
 from .git_change import OID, change_path, source_head
+from .model_jobs import ModelJobs
 from .repository_index import RepositoryIndex
 from .sensitive import SECRET
 from .workspace import Denied
@@ -99,11 +100,29 @@ class Node(TypedDict):
     input: dict[str, Any]
 
 
+class ModelTask(TypedDict):
+    role: str
+    contract: str
+    generation: dict[str, object]
+
+
+class Inference(TypedDict):
+    budget: int
+    contract: dict[str, str]
+    tasks: dict[str, ModelTask]
+    file_bytes: NotRequired[int]
+
+
+class ResumeModel(Denied):
+    """A provider turn requires renewed approval before it can be attempted."""
+
+
 class Manifest(TypedDict):
     branch: str
     plan: str | None
     nodes: list[Node]
     combined_validation: NotRequired[bool]
+    inference: NotRequired[Inference]
 
 
 def key(value: object) -> str:
@@ -119,9 +138,13 @@ def read_manifest(text: str) -> Manifest:
         raise Denied("workflow manifest is not JSON") from error
     if (
         not isinstance(data, dict)
-        or data.keys()
-        not in ({"branch", "plan", "nodes"}, {"branch", "plan", "nodes", "combined_validation"})
+        or not {"branch", "plan", "nodes"} <= data.keys()
+        or not data.keys() <= {"branch", "plan", "nodes", "combined_validation", "inference"}
         or ("combined_validation" in data and data["combined_validation"] is not True)
+        or (
+            "inference" in data
+            and (not isinstance(data["inference"], dict) or not data.get("combined_validation"))
+        )
     ):
         raise Denied("workflow manifest does not match version one")
     branch, plan, nodes = data["branch"], data["plan"], data["nodes"]
@@ -130,7 +153,7 @@ def read_manifest(text: str) -> Manifest:
     if plan is not None:
         key(plan)
     if not isinstance(nodes, list) or not 1 <= len(nodes) <= 32:
-        raise Denied("workflow requires between one and 32 nodes")
+        raise Denied("workflow exceeds its 32-node bound")
     names: set[str] = set()
     for node in nodes:
         if not isinstance(node, dict) or node.keys() != {"id", "role", "dependencies", "input"}:
@@ -166,6 +189,10 @@ def read_manifest(text: str) -> Manifest:
     manifest: Manifest = {"branch": branch, "plan": plan, "nodes": typed}
     if data.get("combined_validation"):
         manifest["combined_validation"] = True
+    if "inference" in data:
+        if data["inference"].get("file_bytes", FILE_BYTES) not in (FILE_BYTES, REVIEWED_FILE_BYTES):
+            raise Denied("invalid reviewed model file limit")
+        manifest["inference"] = cast(Inference, data["inference"])
     return manifest
 
 
@@ -211,9 +238,13 @@ def scope(node: Node, nodes: dict[str, Node]) -> str | None:
 
 
 class Workflow:
-    def __init__(self, db: sqlite3.Connection, changes: LocalChanges) -> None:
+    def __init__(
+        self, db: sqlite3.Connection, changes: LocalChanges, models: ModelJobs | None = None
+    ) -> None:
         self.db = db
         self.changes = changes
+        self.models = models
+        self.background: dict[str, asyncio.Task[dict[str, object]]] = {}
         self.index = RepositoryIndex(db)
         self.active: set[str] = set()
         self.refreshing = False
@@ -325,6 +356,12 @@ class Workflow:
         ):
             raise Denied("current workflow approval required")
         self.fresh(row)
+        if row["status"] == "paused":
+            with self.db:
+                self.db.execute(
+                    "UPDATE workflow_node SET status='pending' WHERE workflow=? AND status='retry'",
+                    (name,),
+                )
         self.transition(name, "approved")
         return self.view(name)
 
@@ -374,12 +411,26 @@ class Workflow:
                 if source_head(self.changes.source, branch) != revision:
                     raise Denied("source branch differs from the approved workflow revision")
                 identifier = self.change_id(name, node["id"])
+                manifest = read_manifest(self.row(name)["manifest"])
+                inference = manifest.get("inference")
+                replacement = payload["replacement"]
+                file_bytes = FILE_BYTES
+                if inference is not None and node["id"] in inference["tasks"]:
+                    from .hierarchy import execute
+
+                    if self.models is None:
+                        raise Denied("Model scheduler is unavailable")
+                    replacement = await execute(
+                        self.models, self, name, branch, revision, node, manifest
+                    )
+                    file_bytes = inference.get("file_bytes", FILE_BYTES)
                 candidate = await self.changes.prepare(
                     identifier,
                     branch,
                     payload["path"],
                     payload["expected"],
-                    payload["replacement"],
+                    replacement,
+                    reviewed_file_bytes=file_bytes,
                 )
                 if (
                     candidate.status not in {"prepared", "validated", "approved", "committed"}
@@ -416,6 +467,8 @@ class Workflow:
             artifact = await self.perform(name, branch, revision, node)
             if artifact.keys() != ROLES[node["role"]].outputs:
                 raise Denied("role output does not match its contract")
+        except ResumeModel as error:
+            self.node_state(name, node["id"], "retry", {"error": str(error)})
         except (Denied, OSError, TimeoutError) as error:
             self.node_state(
                 name,
@@ -436,12 +489,18 @@ class Workflow:
         self.active.add(name)
         self.transition(name, "running")
         manifest = read_manifest(row["manifest"])
+        inference = manifest.get("inference")
+        model_nodes = inference["tasks"] if inference else {}
+        deadline = time.monotonic() + 900
         index = {node["id"]: node for node in manifest["nodes"]}
         try:
             while self.row(name)["status"] == "running":
                 status = dict(
                     self.db.execute("SELECT id,status FROM workflow_node WHERE workflow=?", (name,))
                 )
+                if "retry" in status.values() or (model_nodes and time.monotonic() >= deadline):
+                    self.pause(name)
+                    break
                 while blocked := [
                     task
                     for task, state in status.items()
@@ -468,6 +527,8 @@ class Workflow:
                 batch = [ready[0]]
                 first = scope(ready[0], index)
                 for other in ready[1:]:
+                    if ready[0]["id"] in model_nodes and other["id"] in model_nodes:
+                        continue
                     if first is not None and scope(other, index) == first:
                         continue
                     if ready[0]["role"] == other["role"] == "testing":
@@ -487,6 +548,26 @@ class Workflow:
             if self.row(name)["status"] in {"running", "pausing"}:
                 self.pause(name)
         return self.view(name)
+
+    async def start_background(self, name: str, version: int) -> None:
+        if self.background or self.active or self.refreshing:
+            raise Denied("the project scheduler or index is busy")
+        job = asyncio.create_task(self.run(name, version))
+        self.background[name] = job
+
+        def finished(task: asyncio.Task[dict[str, object]]) -> None:
+            self.background.pop(name, None)
+            if not task.cancelled():
+                task.exception()
+
+        job.add_done_callback(finished)
+        await asyncio.sleep(0)
+
+    async def stop_background(self) -> None:
+        jobs = tuple(self.background.values())
+        for task in jobs:
+            task.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
 
     def request_pause(self, name: str, version: int) -> dict[str, object]:
         row = self.row(name)

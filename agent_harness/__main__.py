@@ -529,6 +529,9 @@ async def handle(
                     guided=guided,
                     model=str(request.get("model", "")),
                     effort=str(request.get("effort", "")),
+                    task_limit=int(field(request, "task_limit", int))
+                    if "task_limit" in request
+                    else engineering.MAX_HIERARCHY_TASKS,
                 )
                 branch = str(request.get("branch", "")).strip()
                 if guided and not branch:
@@ -577,6 +580,8 @@ async def handle(
                 "work-build",
                 "work-validate",
                 "work-integrate",
+                "work-replan",
+                "work-repair",
             }:
                 session = Guided(models, workflow, integration)
                 if operation == "work-list":
@@ -712,12 +717,15 @@ async def serve(
             changes.recover()
             models = ModelJobs(db, directory, provider_config)
             models.recover()
-            workflow = Workflow(db, changes)
+            workflow = Workflow(db, changes, models)
             workflow.recover()
             integration = Integration(db, changes, workflow)
             integration.recover()
             remote = RemoteEffects(db, integration, github)
-            await listen(directory, store, changes, models, workflow, integration, remote)
+            try:
+                await listen(directory, store, changes, models, workflow, integration, remote)
+            finally:
+                await workflow.stop_background()
         finally:
             os.close(root_fd)
 
@@ -794,6 +802,8 @@ def parser() -> argparse.ArgumentParser:
     work.add_argument("--execution", choices=("auto", "fast", "standard", "full"), default="auto")
     work.add_argument("--model", default="")
     work.add_argument("--effort", default="")
+    work.add_argument("--task-limit", type=int)
+    work.add_argument("--workflow-tokens", type=int)
     commands.add_parser("register").add_argument("root", type=Path)
     commands.add_parser("init-project").add_argument("root", type=Path)
     server = commands.add_parser("serve")
@@ -1101,6 +1111,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "effort": args.effort,
                 }
             )
+            if not args.resume:
+                for option in ("task_limit", "workflow_tokens"):
+                    if (value := getattr(args, option)) is not None:
+                        initial[option] = value
             try:
                 asyncio.run(
                     guided_work(

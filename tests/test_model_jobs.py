@@ -71,15 +71,21 @@ for line in sys.stdin:
             emit(id=92,method='item/commandExecution/requestApproval',params={})
             continue
         text='{"summary":"Free local storage.","steps":["Review retained fixture files."]}'
+        if scenario=='oversized':
+            text='x'*7000
         if scenario=='malformed':
             text='{"summary":1}'
         emit(method='item/completed',params={'threadId':'thread-fixture','turnId':'turn-fixture',
             'item':{'type':'agentMessage','text':text}})
-        emit(method='thread/tokenUsage/updated',params={'threadId':'thread-fixture',
-            'turnId':'turn-fixture','tokenUsage':{'last':{'inputTokens':20,
-                'outputTokens':6,'cachedInputTokens':3}}})
+        counters={'threadId':'thread-fixture','turnId':'turn-fixture',
+                  'tokenUsage':{'last':{'inputTokens':20,'outputTokens':6,'cachedInputTokens':3}}}
+        if scenario!='late':
+            emit(method='thread/tokenUsage/updated',params=counters)
+            emit(method='thread/tokenUsage/updated',params=counters)
         emit(method='turn/completed',params={'threadId':'thread-fixture',
             'turn':{'id':'turn-fixture','status':'completed'}})
+        if scenario=='late':
+            emit(method='thread/tokenUsage/updated',params=counters)
     elif op=='turn/interrupt':
         emit(id=key,result={})
 """
@@ -104,6 +110,32 @@ async def fake_app(scenario: str) -> AsyncIterator[AppServer]:
 
 
 class ProviderTests(IsolatedAsyncioTestCase):
+    async def test_rejected_and_late_accounting_settles_once(self) -> None:
+        with TemporaryDirectory() as scratch, closing(open_db(Path(scratch))) as db:
+            jobs = ModelJobs(db, Path(scratch), CodexConfig(Path("/fixture"), Path("/fixture")))
+            with (
+                patch.object(CodexConfig, "check"),
+                patch.object(model_jobs, "exclusive", return_value=nullcontext()),
+            ):
+                for scenario, state in (
+                    ("oversized", "paused"),
+                    ("malformed", "paused"),
+                    ("late", "completed"),
+                ):
+                    job = jobs.submit(scenario, "codex", PACKET)
+                    ready = jobs.approve(job.id, job.version, job.digest)
+                    with patch.object(model_jobs, "codex", return_value=fake_app(scenario)):
+                        result = await jobs.run(ready.id, ready.version)
+                    self.assertEqual(result.status, state)
+                    attempts = jobs.attempts(job.id)
+                    self.assertEqual(len(attempts), 1)
+                    self.assertEqual(
+                        (attempts[0]["input"], attempts[0]["output"], attempts[0]["charged"]),
+                        (20, 6, 26),
+                    )
+            jobs.recover()
+            self.assertEqual(jobs.attempts("oversized")[0]["charged"], 26)
+
     def test_npm_wrapper_resolves_to_native_package_without_executing_wrapper(self) -> None:
         with TemporaryDirectory() as directory, patch("platform.machine", return_value="x86_64"):
             root = Path(directory)
@@ -171,6 +203,18 @@ class ProviderTests(IsolatedAsyncioTestCase):
                     self.assertEqual(attempt["charged"], charge)
                     self.assertIsNone(attempt["input"])
         self.assertEqual(parse_plan(json.dumps(PLAN)), PLAN)
+        edit = {"path": "app.py", "before": "", "after": "def main():\n    return 0\n"}
+        self.assertEqual(
+            parse_plan(
+                json.dumps({"summary": "Add entry point.", "edit": edit}), artifact="implementation"
+            ),
+            {"summary": "Add entry point.", "steps": [json.dumps(edit)]},
+        )
+        with self.assertRaisesRegex(ProviderStopped, "edit does not match"):
+            parse_plan(
+                json.dumps({"summary": "Invalid edit.", "edit": {**edit, "after": None}}),
+                artifact="implementation",
+            )
 
     async def test_proxy_rejects_other_hosts_and_dials_only_the_allowed_target(self) -> None:
         calls: list[tuple[str, int]] = []

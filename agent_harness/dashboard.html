@@ -39,6 +39,8 @@
         <label>Target paths <input name="paths" placeholder="Discover automatically"></label>
         <label>Codex model <input name="model" placeholder="Use configured model"></label>
         <label>Reasoning effort <input name="effort" placeholder="Use configured effort"></label>
+        <label>Implementation task limit <input name="task_limit" type="number" min="2" max="8" placeholder="8"></label>
+        <label>Workflow token limit <input name="workflow_tokens" type="number" min="12000" max="120000" placeholder="Use workflow default"></label>
       </details>
       <button id="prepare-request" disabled>Prepare request</button>
     </form>

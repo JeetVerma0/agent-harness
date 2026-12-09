@@ -36,6 +36,8 @@ ACTION = {
     "work-build",
     "work-validate",
     "work-integrate",
+    "work-replan",
+    "work-repair",
     "workflow-approve",
     "workflow-run",
     "workflow-pause",

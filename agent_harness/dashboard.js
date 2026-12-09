@@ -157,6 +157,8 @@ let workBusy = false;
 const workActions = {
   packet: ["work-send", "model", "digest", "Authorize Codex request"],
   "model-paused": ["work-send", "model", "digest", "Authorize model retry"],
+  replan: ["work-replan", null, null, "Prepare a smaller planning request"],
+  repair: ["work-repair", "workflow", "digest", "Approve one scoped correction"],
   plan: ["work-build", "model", "result_digest", "Approve plan and build"],
   "resume-build": ["work-build", "workflow", "digest", "Resume approved scope"],
   validate: ["work-validate", null, null, "Validate changes"],
@@ -167,6 +169,8 @@ const phaseNames = {
   plan: "Review the proposed edits and file scope before starting the workflow.",
   "model-running": "Codex is preparing the plan.",
   "model-paused": "The model request paused. A retry needs approval and budget.",
+  replan: "The output contract was exceeded. Prepare a compact architecture or reduce the request scope.",
+  repair: "A file exceeded its output contract. Authorize one final attempt for that file within the approved scope and budget.",
   building: "Applying the reviewed workflow in isolated worktrees.",
   "resume-build": "The workflow can resume within its existing scope.",
   validate: "The candidate is ready for combined sandbox validation.",
@@ -183,19 +187,31 @@ function renderWork(view) {
   const routing = model.routing;
   const usage = view.usage;
   const plan = model.result;
-  const failure = view.integration?.error || model.error;
+  const failedNode = view.workflow?.nodes.find((node) => ["failed", "retry"].includes(node.status));
+  const failure = view.integration?.error || view.envelope_error || model.error || failedNode?.artifact?.error;
   el("work-state").textContent = [
     view.description, phaseNames[view.phase], `${routing.mode} · ${routing.reason}`,
     `Destination ${view.destination}`, view.integration?.commit_oid, failure
   ].filter(Boolean).join(" · ");
   el("work-usage").textContent =
-    `Reported: ${usage.input} input / ${usage.output} output · ${usage.reserved} reserved · ${usage.conservative} charged for unknown usage · ${usage.remaining} budget remaining`;
+    `Reported: ${usage.input} input / ${usage.output} output · ${usage.cached} cached · ${usage.attempts} attempts · ${usage.reserved} reserved · ${usage.conservative} charged for unknown usage${usage.prior_charged ? ` · ${usage.prior_charged} charged before replanning` : ""} · ${usage.remaining} / ${usage.budget} budget remaining`;
   const receipt = view.integration?.receipt;
   const choice = model.model || {};
   const confirmation = choice.confirmed ? `confirmed ${choice.resolved}${choice.effort_resolved ? ` / ${choice.effort_resolved}` : ""}` : "effective model unverified";
   let detail = "";
   if (["packet", "model-paused"].includes(view.phase)) detail = model.packet;
-  if (view.phase === "plan") {
+  if (view.phase === "plan" && view.envelope) {
+    const scope = view.envelope.inference;
+    detail = [plan.summary,
+      `Authorize bounded Codex implementation tasks within ${scope.budget} workflow tokens. One file per task (up to ${scope.file_bytes || 4096} UTF-8 bytes) and at most one corrective attempt per task.`,
+      ...Object.entries(scope.contract).map(([field, value]) => `${field}: ${value}`),
+      ...view.envelope.nodes.filter((node) => scope.tasks[node.id]).map((node) => {
+        const task = scope.tasks[node.id];
+        const owners = new Set(node.dependencies.map((id) => view.envelope.nodes.find((item) => item.id === id)?.input.target || id));
+        return `${node.input.path} · ${task.role} · ${task.generation.model} · ${task.contract}${owners.size ? ` · after ${[...owners].join(", ")}` : ""}`;
+      })
+    ].join("\n\n");
+  } else if (view.phase === "plan") {
     const edits = plan.steps.map((raw) => {
       try {
         const edit = JSON.parse(raw);
@@ -210,10 +226,18 @@ function renderWork(view) {
   el("packet").hidden = !detail;
   el("packet").textContent = detail;
   const taskStatus = Object.fromEntries((view.workflow?.nodes || []).map((node) => [node.id, node.status]));
+  const ai = Object.fromEntries((view.model_tasks || []).map((task) => [task.node, task]));
   list("work-nodes", [
-    `AI planning · ${model.route} · requested ${choice.requested || "configured Codex model"}${choice.effort_requested ? ` / ${choice.effort_requested}` : ""} · ${confirmation} · ${model.status}`,
-    ...(view.workflow?.manifest.nodes || []).map((node) =>
-      `${node.id} · ${node.role} · deterministic · ${taskStatus[node.id]}${node.dependencies.length ? ` ← ${node.dependencies.join(", ")}` : ""}`),
+    `AI ${routing.artifact === "architecture" ? "architecture" : "planning"} · ${model.route} · requested ${choice.requested || "configured Codex model"}${choice.effort_requested ? ` / ${choice.effort_requested}` : ""} · ${confirmation} · ${model.status}`,
+    ...(view.workflow?.manifest.nodes || []).map((node) => {
+      const task = ai[node.id];
+      const observed = task?.attempts.at(-1);
+      const use = observed?.attempts.at(-1);
+      const requested = task ? `${task.generation.model}${task.generation.effort ? ` / ${task.generation.effort}` : ""}` : "";
+      const actual = observed?.model?.confirmed ? `confirmed ${observed.model.resolved}${observed.model.effort_resolved ? ` / ${observed.model.effort_resolved}` : ""}` : "effective model unverified";
+      const label = task ? `AI ${task.role} · Codex requested ${requested} · ${actual}${use ? ` · ${use.input ?? "unknown"} input / ${use.output ?? "unknown"} output · ${task.attempts.length} attempt(s) · ${use.latency_ms ?? "unknown"} ms` : ""}` : `${node.role} · deterministic`;
+      return `${node.id} · ${label} · ${taskStatus[node.id]}${observed?.error ? ` · ${observed.error}` : ""}${node.dependencies.length ? ` ← ${node.dependencies.join(", ")}` : ""}`;
+    }),
     ...(receipt ? [`Combined sandbox validation · ${receipt.passed ? "passed" : "failed"}`] : [])
   ]);
   const action = workActions[view.phase];
@@ -227,7 +251,7 @@ async function advance(view) {
   const current = generation;
   const [operation, section, binding] = workActions[view.phase];
   const fields = {id: view.id};
-  if (section) Object.assign(fields, {version: view[section].version, digest: view[section][binding]});
+  if (section) Object.assign(fields, {version: view[section].version, digest: view.approval || view[section][binding]});
   workBusy = true;
   el("work-state").textContent = "Working… You can return to this request from Recent requests.";
   try {
@@ -317,6 +341,10 @@ async function start() {
     event.preventDefault();
     const current = generation;
     const form = Object.fromEntries(new FormData(event.currentTarget));
+    for (const field of ["task_limit", "workflow_tokens"]) {
+      if (form[field]) form[field] = Number(form[field]);
+      else delete form[field];
+    }
     el("prepare-request").disabled = true;
     try {
       renderWork(await rpc("work-propose", form));
@@ -348,9 +376,12 @@ async function start() {
       try {
         const data = await rpc("dashboard-overview");
         if (current === generation) monitoring(data);
-        if (activeWork && workBusy) {
+        if (activeWork) {
           const view = await rpc("work-show", {id: activeWork});
-          if (current === generation && workBusy && /running|building|validating|committing/.test(view.phase)) renderWork(view);
+          if (current === generation && (workBusy ? /running|building|validating|committing/.test(view.phase) : true)) {
+            if (!workBusy && view.phase === "validate" && view.envelope) await advance(view);
+            else renderWork(view);
+          }
         }
       } catch (error) {
         if (current === generation) status.textContent = error.message;

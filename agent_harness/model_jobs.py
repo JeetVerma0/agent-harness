@@ -12,7 +12,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TypedDict, cast
 
-from .codex_provider import MODEL, TURN_BUDGET, CloudResult, CodexConfig, ProviderStopped, codex
+from .codex_provider import (
+    MODEL,
+    TURN_BUDGET,
+    CloudResult,
+    CodexConfig,
+    ProviderStopped,
+    Usage,
+    codex,
+)
 from .model_options import Generation, validate
 from .ollama_provider import CHAT, EMBED, local_route, local_summary
 from .sensitive import SECRET
@@ -198,7 +206,23 @@ class ModelJobs:
                 raise Denied("operation key already belongs to a different model request")
         return job
 
-    def approve(self, key: str, version: int, digest: str) -> Job:
+    def require_envelope(self, key: str, envelope: str | None) -> None:
+        role = self.role(key)
+        scope = json.loads(role.scope) if role and role.scope else None
+        if isinstance(scope, dict) and scope.get("parent"):
+            row = self.db.execute(
+                "SELECT digest,status FROM workflow WHERE id=?", (scope["parent"],)
+            ).fetchone()
+            if (
+                not envelope
+                or scope.get("envelope") != envelope
+                or row is None
+                or tuple(row) != (envelope, "running")
+            ):
+                raise Denied("Model task requires the current reviewed workflow envelope")
+
+    def approve(self, key: str, version: int, digest: str, *, envelope: str | None = None) -> Job:
+        self.require_envelope(key, envelope)
         job = self.job(key)
         if (
             job.version != version
@@ -222,7 +246,8 @@ class ModelJobs:
             )
         return self.job(key)
 
-    async def run(self, key: str, version: int) -> Job:
+    async def run(self, key: str, version: int, *, envelope: str | None = None) -> Job:
+        self.require_envelope(key, envelope)
         job = self.job(key)
         role = self.role(key)
         if job.status in {"completed", "accepted"}:
@@ -317,6 +342,12 @@ class ModelJobs:
             error = "provider timed out; review accounting before authorizing a retry"
         except (OSError, ValueError):
             error = "provider transport or response failed; check doctor before retrying"
+        if used_input is None and used_output is None:
+            recorded = self.db.execute(
+                "SELECT input,cached,output FROM model_attempt WHERE job=? AND number=?",
+                (job.id, number),
+            ).fetchone()
+            used_input, cached, used_output = recorded
         charged = (
             used_input + used_output
             if used_input is not None and used_output is not None
@@ -355,6 +386,9 @@ class ModelJobs:
         try:
             self.config.check()
             options = self.generation(job.id)
+            role = self.role(job.id)
+            scope = json.loads(role.scope) if role and role.scope else None
+            artifact = str(scope.get("artifact", "")) if isinstance(scope, dict) else ""
             runtime = self.directory / ("codex-" + hashlib.sha256(job.id.encode()).hexdigest()[:24])
             async with asyncio.timeout(options.timeout), codex(self.config, runtime) as app:
                 await app.initialize()
@@ -368,12 +402,14 @@ class ModelJobs:
                         )
                 try:
                     identifier = await app.thread(
-                        thread, model=options.model, effort=options.effort
+                        thread, model=options.model, effort=options.effort, artifact=artifact
                     )
                 except ProviderStopped as error:
                     if thread is None or str(error) != "provider thread missing":
                         raise
-                    identifier = await app.thread(None, model=options.model, effort=options.effort)
+                    identifier = await app.thread(
+                        None, model=options.model, effort=options.effort, artifact=artifact
+                    )
                 with self.db:
                     self.db.execute(
                         "UPDATE model_attempt SET thread = ?, provider_config=? WHERE job = ? AND number = ?",
@@ -390,20 +426,25 @@ class ModelJobs:
                         )
 
                 dispatched = True
-                role = self.role(job.id)
-                scope = json.loads(role.scope) if role and role.scope else None
-                if isinstance(scope, list) or (isinstance(scope, dict) and "branch" in scope):
-                    return await app.plan(
+                engineering = isinstance(scope, list) or (
+                    isinstance(scope, dict) and ("branch" in scope or bool(artifact))
+                )
+                try:
+                    result = await app.plan(
                         identifier,
                         job.packet,
                         turn_started,
                         stop,
-                        engineering=True,
+                        engineering=engineering,
                         output_bytes=options.output_bytes,
+                        artifact=artifact,
                     )
-                return await app.plan(
-                    identifier, job.packet, turn_started, stop, output_bytes=options.output_bytes
-                )
+                except ProviderStopped as error:
+                    self.record_usage(job.id, number, error.usage)
+                    raise
+                self.record_usage(job.id, number, result["usage"])
+                return result
+
         except (Denied, OSError, TimeoutError) as error:
             if dispatched:
                 raise
@@ -413,6 +454,21 @@ class ModelJobs:
                 else ("Codex could not start its sandbox session; check doctor before retrying")
             )
             raise ProviderStopped(f"Before model dispatch: {message}", undelivered=True) from error
+
+    def record_usage(self, key: str, number: int, usage: Usage | None) -> None:
+        if usage is not None:
+            with self.db:
+                self.db.execute(
+                    "UPDATE model_attempt SET charged=?,input=?,cached=?,output=? WHERE job=? AND number=?",
+                    (
+                        usage["input"] + usage["output"],
+                        usage["input"],
+                        usage["cached"],
+                        usage["output"],
+                        key,
+                        number,
+                    ),
+                )
 
     def accept(self, key: str, version: int, digest: str) -> Job:
         job = self.job(key)
