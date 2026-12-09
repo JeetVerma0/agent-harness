@@ -187,11 +187,13 @@ function renderWork(view) {
   const routing = model.routing;
   const usage = view.usage;
   const plan = model.result;
-  const failedNode = view.workflow?.nodes.find((node) => ["failed", "retry"].includes(node.status));
-  const failure = view.integration?.error || view.envelope_error || model.error || failedNode?.artifact?.error;
+  const workflowNodes = view.workflow?.nodes || [];
+  const failedNode = workflowNodes.find((node) => ["failed", "retry"].includes(node.status) && node.artifact?.error);
+  const taskError = failedNode ? `${failedNode.id}: ${failedNode.artifact.error}` : "";
+  const failure = view.integration?.error || view.envelope_error || model.error;
   el("work-state").textContent = [
     view.description, phaseNames[view.phase], `${routing.mode} · ${routing.reason}`,
-    `Destination ${view.destination}`, view.integration?.commit_oid, failure
+    `Destination ${view.destination}`, view.integration?.commit_oid, taskError, failure
   ].filter(Boolean).join(" · ");
   el("work-usage").textContent =
     `Reported: ${usage.input} input / ${usage.output} output · ${usage.cached} cached · ${usage.attempts} attempts · ${usage.reserved} reserved · ${usage.conservative} charged for unknown usage${usage.prior_charged ? ` · ${usage.prior_charged} charged before replanning` : ""} · ${usage.remaining} / ${usage.budget} budget remaining`;
@@ -225,7 +227,7 @@ function renderWork(view) {
   if (view.diff) detail = view.diff;
   el("packet").hidden = !detail;
   el("packet").textContent = detail;
-  const taskStatus = Object.fromEntries((view.workflow?.nodes || []).map((node) => [node.id, node.status]));
+  const taskStates = Object.fromEntries(workflowNodes.map((node) => [node.id, node]));
   const ai = Object.fromEntries((view.model_tasks || []).map((task) => [task.node, task]));
   list("work-nodes", [
     `AI ${routing.artifact === "architecture" ? "architecture" : "planning"} · ${model.route} · requested ${choice.requested || "configured Codex model"}${choice.effort_requested ? ` / ${choice.effort_requested}` : ""} · ${confirmation} · ${model.status}`,
@@ -236,7 +238,9 @@ function renderWork(view) {
       const requested = task ? `${task.generation.model}${task.generation.effort ? ` / ${task.generation.effort}` : ""}` : "";
       const actual = observed?.model?.confirmed ? `confirmed ${observed.model.resolved}${observed.model.effort_resolved ? ` / ${observed.model.effort_resolved}` : ""}` : "effective model unverified";
       const label = task ? `AI ${task.role} · Codex requested ${requested} · ${actual}${use ? ` · ${use.input ?? "unknown"} input / ${use.output ?? "unknown"} output · ${task.attempts.length} attempt(s) · ${use.latency_ms ?? "unknown"} ms` : ""}` : `${node.role} · deterministic`;
-      return `${node.id} · ${label} · ${taskStatus[node.id]}${observed?.error ? ` · ${observed.error}` : ""}${node.dependencies.length ? ` ← ${node.dependencies.join(", ")}` : ""}`;
+      const state = taskStates[node.id];
+      const error = state?.artifact?.error || observed?.error;
+      return `${node.id} · ${label} · ${state?.status}${error ? ` · ${error}` : ""}${node.dependencies.length ? ` ← ${node.dependencies.join(", ")}` : ""}`;
     }),
     ...(receipt ? [`Combined sandbox validation · ${receipt.passed ? "passed" : "failed"}`] : [])
   ]);

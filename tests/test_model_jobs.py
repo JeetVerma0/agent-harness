@@ -22,7 +22,7 @@ from agent_harness.codex_provider import (
     parse_plan,
 )
 from agent_harness.model_egress import relay
-from agent_harness.model_jobs import ModelJobs
+from agent_harness.model_jobs import ModelJobs, RoleRequest
 from agent_harness.store import open_db
 from agent_harness.workspace import Denied
 
@@ -75,6 +75,9 @@ for line in sys.stdin:
             text='x'*7000
         if scenario=='malformed':
             text='{"summary":1}'
+        if scenario=='large-edit':
+            text=json.dumps({'summary':'Oversized edit','edit':{
+                'path':'fixture.py','before':'','after':'é'*3073}}, ensure_ascii=False)
         emit(method='item/completed',params={'threadId':'thread-fixture','turnId':'turn-fixture',
             'item':{'type':'agentMessage','text':text}})
         counters={'threadId':'thread-fixture','turnId':'turn-fixture',
@@ -120,13 +123,27 @@ class ProviderTests(IsolatedAsyncioTestCase):
                 for scenario, state in (
                     ("oversized", "paused"),
                     ("malformed", "paused"),
+                    ("large-edit", "paused"),
                     ("late", "completed"),
                 ):
-                    job = jobs.submit(scenario, "codex", PACKET)
+                    role = (
+                        RoleRequest(
+                            "testing", 12000, '{"artifact":"implementation","file_bytes":6144}'
+                        )
+                        if scenario == "large-edit"
+                        else None
+                    )
+                    job = jobs.submit(scenario, "codex", PACKET, role)
                     ready = jobs.approve(job.id, job.version, job.digest)
                     with patch.object(model_jobs, "codex", return_value=fake_app(scenario)):
                         result = await jobs.run(ready.id, ready.version)
                     self.assertEqual(result.status, state)
+                    if scenario == "large-edit":
+                        self.assertEqual(
+                            result.error,
+                            "Model file was 6146 UTF-8 bytes and exceeded the 6144-byte materialization bound",
+                        )
+                        self.assertIsNone(result.result)
                     attempts = jobs.attempts(job.id)
                     self.assertEqual(len(attempts), 1)
                     self.assertEqual(

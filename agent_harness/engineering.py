@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import cast
 
-from .changes import FILE_BYTES
+from .changes import FILE_BYTES, IMPLEMENTATION_TARGET_BYTES, REVIEWED_FILE_BYTES
 from .codex_provider import TURN_BUDGET, parse_plan
 from .git_change import OID, change_path, check_object_store, git, source_head
 from .model_jobs import LOCAL_BUDGET, MAX_ATTEMPTS, Job, ModelJobs, RoleRequest, scan
@@ -385,7 +385,9 @@ def propose(
             "requirements, interfaces, security, validation (each a concise string, under 650 bytes). Include exact endpoint "
             "methods, fields, and cross-file function signatures (including a testable server startup) where applicable. Remaining steps "
             "each have exactly id, path, needs (a list of task ids), contract (up to 400 UTF-8 bytes). "
-            f"One task owns one file, at most {selected.task_limit} tasks. Budget 3500 UTF-8 bytes per file. "
+            f"One task owns one file, at most {selected.task_limit} tasks. Aim for {IMPLEMENTATION_TARGET_BYTES} "
+            f"UTF-8 bytes per file; hard limit {REVIEWED_FILE_BYTES} bytes. "
+            "Split broad tests by concern into distinct files within the task limit; use shared setup or table-driven cases. "
             "For an HTTP server with multiple endpoints, give request parsing and input validation a separate file "
             "from network I/O and dispatch. Allocate tasks for these boundaries before spending slots on optional files. "
             "Make dependencies explicit, keeping independent tasks separate. Include unittest files under tests/ "

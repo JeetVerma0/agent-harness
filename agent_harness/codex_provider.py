@@ -19,6 +19,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, TypedDict, cast
 
+from .changes import file_size_error
 from .model_egress import LOOPBACK_BRIDGE, proxy
 from .workspace import Denied, private_directory
 
@@ -95,7 +96,9 @@ class CloudResult(TypedDict):
     usage: Usage | None
 
 
-def parse_plan(text: str, *, engineering: bool = False, artifact: str = "") -> Plan:
+def parse_plan(
+    text: str, *, engineering: bool = False, artifact: str = "", file_bytes: int | None = None
+) -> Plan:
     step_limit = {"architecture": 620, "implementation": 10000}.get(
         artifact, 4096 if engineering else 240
     )
@@ -118,6 +121,28 @@ def parse_plan(text: str, *, engineering: bool = False, artifact: str = "") -> P
     summary, steps = raw["summary"], raw["steps"]
     if artifact and (not isinstance(summary, str) or not 1 <= len(summary.strip()) <= 240):
         raise ProviderStopped("provider summary exceeds the output contract")
+    if (
+        artifact == "implementation"
+        and file_bytes is not None
+        and isinstance(steps, list)
+        and len(steps) == 1
+    ):
+        try:
+            edit = json.loads(steps[0])
+        except (TypeError, ValueError) as error:
+            raise ProviderStopped("provider edit does not match the output contract") from error
+        if (
+            not isinstance(edit, dict)
+            or edit.keys() != {"path", "before", "after"}
+            or any(not isinstance(value, str) for value in edit.values())
+        ):
+            raise ProviderStopped("provider edit does not match the output contract")
+        try:
+            size = len(edit["after"].encode("utf-8"))
+        except UnicodeEncodeError as error:
+            raise ProviderStopped("provider edit is not valid UTF-8") from error
+        if size > file_bytes:
+            raise ProviderStopped(file_size_error(size, file_bytes))
     if (
         not isinstance(summary, str)
         or not 1 <= len(summary.strip()) <= 240
@@ -504,6 +529,7 @@ class AppServer:
         engineering: bool = False,
         output_bytes: int = 16_384,
         artifact: str = "",
+        file_bytes: int | None = None,
     ) -> CloudResult:
         result = await self.call(
             "turn/start",
@@ -548,7 +574,9 @@ class AppServer:
                 if rejected:
                     raise ProviderStopped("provider output exceeded the packet bound", usage)
                 try:
-                    result_plan = parse_plan(text, engineering=engineering, artifact=artifact)
+                    result_plan = parse_plan(
+                        text, engineering=engineering, artifact=artifact, file_bytes=file_bytes
+                    )
                 except ProviderStopped as error:
                     raise ProviderStopped(str(error), usage) from error
                 return {"plan": result_plan, "usage": usage}

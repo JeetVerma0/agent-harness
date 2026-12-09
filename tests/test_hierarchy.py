@@ -28,6 +28,8 @@ async def cloud(self, job, number, thread, stop):
     binding = json.loads(self.role(job.id).scope)
     usage = {'input': 120, 'cached': 20, 'output': 8}
     if binding['artifact'] == 'architecture':
+        assert 'Aim for 3500 UTF-8 bytes per file; hard limit 6144 bytes' in job.packet
+        assert 'Split broad tests by concern into distinct files' in job.packet
         steps = [{'requirements': 'A modular fixture.', 'interfaces':'Each module owns a value.',
                   'security':'Use only the standard library.', 'validation':'Check six values.'}]
         for i in range(6):
@@ -46,6 +48,13 @@ async def cloud(self, job, number, thread, stop):
         if node == 'code-test':
             target = 'tests/test_all.py'
             code = "import unittest\nfrom piece5 import value\nclass Check(unittest.TestCase):\n    def test_value(self): self.assertEqual(value(),5)\n"
+            variant = binding['variant']
+            limit = binding['file_bytes']
+            assert f'hard limit {limit} bytes' in job.packet
+            if variant:
+                assert f'Aim for {3500 - 500 * variant} UTF-8 bytes' in job.packet
+                assert 'exceeded the 6144-byte materialization bound' in job.packet
+                assert 'table-driven assertions' in job.packet
             if binding['variant'] < 2:
                 code += '# oversized test fixture\n' * 260
         else:
@@ -61,15 +70,20 @@ async def cloud(self, job, number, thread, stop):
 ModelJobs.cloud = cloud
 """
 
-INTERRUPT = """
+INTERRUPT = r"""
 import os
 import signal
+from agent_harness import hierarchy
 from agent_harness.workflow import Workflow
+original_packet = hierarchy.packet_for
+def prior_release_packet(*args):
+    return original_packet(*args) + '\nPersisted before restart.'
+hierarchy.packet_for = prior_release_packet
 state = Workflow.node_state
 def terminate(self, name, node, status, artifact=None):
-    state(self,name,node,status,artifact)
     if node == 'code-file0' and status == 'completed':
         os.kill(os.getpid(), signal.SIGKILL)
+    state(self,name,node,status,artifact)
 Workflow.node_state = terminate
 """
 
@@ -87,11 +101,19 @@ class HierarchyAcceptance(GitFixture):
         self.fail(f"Workflow did not reach {state}")
 
     def test_seven_files_reuse_completed_task_and_account_for_output_rejection(self) -> None:
+        self.exercise_bounded_repair(exhaust=False)
+
+    def test_repeated_oversize_preserves_artifacts_and_exhausts_repair(self) -> None:
+        self.exercise_bounded_repair(exhaust=True)
+
+    def exercise_bounded_repair(self, *, exhaust: bool) -> None:
         project = "hierarchy"
         home: Path = self.base / "fresh"
         self.cli("init-project", str(home), project=project)
         initial = self.git("rev-parse", "main", root=home)
         fixture = MODEL_FIXTURE + IMPLEMENTATION
+        if exhaust:
+            fixture = fixture.replace("if binding['variant'] < 2:", "if binding['variant'] <= 2:")
         with self.coordinator(project=project, bootstrap=fixture + INTERRUPT) as process:
             self.assertNotIn(
                 "error", self.rpc("role-model", project=project, role="testing", effort="medium")
@@ -151,6 +173,7 @@ class HierarchyAcceptance(GitFixture):
             )
             pending_repair = self.wait(name, "repair", project=project)
             workflow = pending_repair["workflow"]
+            completed = [row for row in workflow["nodes"] if row["status"] == "completed"]
             self.assertIn(
                 "error",
                 self.rpc(
@@ -168,12 +191,39 @@ class HierarchyAcceptance(GitFixture):
                 version=workflow["version"],
                 digest=workflow["digest"],
             )
-            ready = self.wait(name, "validate", project=project)
+            ready = self.wait(name, "blocked" if exhaust else "validate", project=project)
             usage = ready["usage"]
             self.assertEqual(usage["attempts"], 11)
             self.assertEqual(usage["charged"], 11 * 128)
             self.assertEqual(usage["cached"], 11 * 20)
             self.assertEqual(usage["unknown"], 0)
+            self.assertEqual(
+                [
+                    row
+                    for row in ready["workflow"]["nodes"]
+                    if row["id"] in {n["id"] for n in completed}
+                ],
+                completed,
+            )
+            if exhaust:
+                failed = next(row for row in ready["workflow"]["nodes"] if row["id"] == "code-test")
+                self.assertRegex(
+                    failed["artifact"]["error"], r"\d+ UTF-8 bytes and exceeded the 6144-byte"
+                )
+                workflow = ready["workflow"]
+                self.assertIn(
+                    "error",
+                    self.rpc(
+                        "work-repair",
+                        project=project,
+                        id=name,
+                        version=workflow["version"],
+                        digest=workflow["digest"],
+                    ),
+                )
+                self.assertIsNone(ready["integration"])
+                self.assertEqual(self.git("rev-parse", "main", root=home), initial)
+                return
             revisions = ready["model_tasks"]
             self.assertEqual(
                 len(next(row for row in revisions if row["node"] == "code-file0")["attempts"]), 1
@@ -210,10 +260,33 @@ class HierarchyAcceptance(GitFixture):
             )
 
     def test_architecture_rejects_duplicate_file_ownership_before_any_child(self) -> None:
+        result = self.review_architecture(IMPLEMENTATION.replace("f'piece{i}.py'", "'same.py'"))
+        self.assertEqual(result["phase"], "blocked")
+        self.assertIn("conflicting file owners", result["envelope_error"])
+        self.assertEqual(result["usage"]["attempts"], 1)
+
+    def test_architecture_can_split_test_ownership_with_distinct_dependencies(self) -> None:
+        split = IMPLEMENTATION.replace(
+            "    else:\n        node =",
+            "        steps.append({'id':'data', 'path':'tests/test_data.py', 'needs':['file0'], "
+            "'contract':'Check storage fixtures independently.'})\n    else:\n        node =",
+        )
+        result = self.review_architecture(split)
+        self.assertEqual(result["phase"], "plan")
+        model_nodes = [
+            node for node in result["envelope"]["nodes"] if node["id"] in {"code-test", "code-data"}
+        ]
+        self.assertEqual(
+            {node["input"]["path"] for node in model_nodes},
+            {"tests/test_all.py", "tests/test_data.py"},
+        )
+        self.assertNotEqual(model_nodes[0]["dependencies"], model_nodes[1]["dependencies"])
+        self.assertEqual(result["usage"]["attempts"], 1)
+
+    def review_architecture(self, generator: str) -> dict[str, Any]:
         project = "hierarchy"
         self.cli("init-project", str(self.base / "fresh"), project=project)
-        fixture = MODEL_FIXTURE + IMPLEMENTATION.replace("f'piece{i}.py'", "'same.py'")
-        with self.coordinator(project=project, bootstrap=fixture):
+        with self.coordinator(project=project, bootstrap=MODEL_FIXTURE + generator):
             prepared = self.rpc("work-propose", project=project, goal=TASK_MANAGER)["result"]
             model = prepared["model"]
             result = self.rpc(
@@ -223,6 +296,4 @@ class HierarchyAcceptance(GitFixture):
                 version=model["version"],
                 digest=model["digest"],
             )["result"]
-            self.assertEqual(result["phase"], "blocked")
-            self.assertIn("conflicting file owners", result["envelope_error"])
-            self.assertEqual(result["usage"]["attempts"], 1)
+            return cast(dict[str, Any], result)

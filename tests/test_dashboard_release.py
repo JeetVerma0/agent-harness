@@ -6,6 +6,8 @@ import asyncio
 import base64
 import http.client
 import json
+import shutil
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -23,6 +25,50 @@ from agent_harness.workspace import Denied
 
 
 class DashboardRelease(GitFixture):
+    def test_dashboard_shows_persisted_workflow_error_on_failed_task(self) -> None:
+        node_js = shutil.which("node")
+        if node_js is None:
+            self.skipTest("Node.js is required for the dashboard rendering check")
+        script = Path(__file__).resolve().parents[1] / "agent_harness" / "dashboard.js"
+        subprocess.run(
+            [
+                node_js,
+                "-e",
+                r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const elements = new Map();
+const makeNode = () => ({textContent: "", replaceChildren(...children) {this.children = children;}});
+const document = {
+    createElement: makeNode,
+    getElementById(id) {
+        if (!elements.has(id)) elements.set(id, makeNode());
+        return elements.get(id);
+    }
+};
+const source = fs.readFileSync(process.argv[1], "utf8");
+const context = vm.createContext({document, sessionStorage: {getItem: () => null}});
+vm.runInContext(source.slice(0, source.lastIndexOf("\nstart().catch")), context);
+const error = "Model file was 6146 UTF-8 bytes and exceeded the 6144-byte materialization bound";
+context.renderWork({
+    id: "fixture", phase: "blocked", usage: {},
+    model: {routing: {}, error: "Earlier provider warning"},
+    workflow: {
+        nodes: [{id: "code-tests", status: "failed", artifact: {error}}],
+        manifest: {nodes: [{id: "code-tests", role: "testing", dependencies: []}]}
+    }
+});
+assert.ok(elements.get("work-state").textContent.includes("code-tests: " + error));
+assert.ok(elements.get("work-nodes").children[1].textContent.includes("code-tests"));
+assert.ok(elements.get("work-nodes").children[1].textContent.endsWith(error));
+""",
+                str(script),
+            ],
+            check=True,
+            timeout=10,
+        )
+
     def test_dashboard_and_cli_share_approval_decisions(self) -> None:
         def rpc(directory: Path, fields: dict[str, str | int]) -> object:
             return asyncio.run(request(directory, fields))

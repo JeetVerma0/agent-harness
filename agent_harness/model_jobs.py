@@ -438,6 +438,7 @@ class ModelJobs:
                         engineering=engineering,
                         output_bytes=options.output_bytes,
                         artifact=artifact,
+                        file_bytes=scope.get("file_bytes") if isinstance(scope, dict) else None,
                     )
                 except ProviderStopped as error:
                     self.record_usage(job.id, number, error.usage)

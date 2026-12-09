@@ -22,6 +22,13 @@ from .workspace import Denied
 POLICY = 1
 FILE_BYTES = 4096
 REVIEWED_FILE_BYTES = 6144
+IMPLEMENTATION_TARGET_BYTES = 3500
+
+
+def file_size_error(actual: int, limit: int) -> str:
+    return (
+        f"Model file was {actual} UTF-8 bytes and exceeded the {limit}-byte materialization bound"
+    )
 
 
 @dataclass(frozen=True)
@@ -153,11 +160,12 @@ class LocalChanges:
         if (
             reviewed_file_bytes not in {FILE_BYTES, REVIEWED_FILE_BYTES}
             or not OID.fullmatch(expected)
-            or len(data) > reviewed_file_bytes
             or b"\0" in data
             or SECRET.search(data)
         ):
             raise Denied("invalid expected blob or replacement payload")
+        if len(data) > reviewed_file_bytes:
+            raise Denied(file_size_error(len(data), reviewed_file_bytes))
         row = self.db.execute("SELECT 1 FROM local_change WHERE id = ?", (key,)).fetchone()
         if row is None:
             base = source_head(self.source, branch)
